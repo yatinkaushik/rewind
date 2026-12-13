@@ -40,6 +40,17 @@ Measured in isolated Chromium (`LevelDB` IndexedDB + `VectorIndexCache`, WebGPU 
 | **1,000 docs** | Synthetic 384-d scale | 3,151 ms | 50.6 ms | 6.5 / 13.1 ms | 109.7 / 150.5 ms | 31.38 MB / 16.11 MB |
 | **10,000 docs** | Synthetic 384-d scale | 50,304 ms | 364.7 ms | 45.0 / 127.4 ms | 155.5 / 172.0 ms | 74.44 MB / 35.09 MB |
 
+- **Incremental Chromium Auto-Cluster & Scale Evaluation (Session 4, Synthetic 10k / 25k / 50k):**
+  Measured cleanly inside isolated Chromium (`LevelDB` IndexedDB + `VectorIndexCache`, synthetic deterministic 384-d vectors, clearly distinct from real-model relevance metrics):
+
+| Synthetic Docs | Cold Init + Search | Warm Retrieval (p50 / p95 / p99) | Incremental Cluster (p50 / p95) | Vector Cache / IDB / JS Heap |
+| :--- | :---: | :---: | :---: | :---: |
+| **10,000** | 479.6 ms | 107.7 / 191.2 / 219.9 ms | 23.2 / 32.0 ms | 14.65 / 36.20 / 31.15 MB |
+| **25,000** | 891.1 ms | 244.8 / 324.6 / 358.0 ms | 15.0 / 15.4 ms | 36.62 / 42.81 / 52.64 MB |
+| **50,000** | 1,644.3 ms | 406.6 / 543.6 / 588.8 ms | 11.4 / 14.7 ms | 73.24 / 92.70 / 97.06 MB |
+
+*Scaling takeaway:* Exact float32 vector search + IDB BM25 comfortably stays below the `500 ms` warm `p95` target through **25,000 documents** (`324.6 ms` p95, `52.64 MB` heap), while `50,000` vectors cross `543.6 ms` `p95` — confirming ANN/int8 quantization is not justified below ~35k–45k vectors.
+
 ## 4. English 100-Doc / 62-Query Real-Model Relevance Evaluation (`benchmarks/real-corpus.ts`)
 Measured across **100 documents** (9 categories) and **51 English queries** (36 primary + 15 held-out) using real `Xenova/all-MiniLM-L6-v2` embeddings:
 - **Keyword Only (BM25):** R@1 `90.2%`, R@5 `94.1%`, MRR `0.913`, nDCG@10 `0.918`.

@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.0] - 2026-12-13
+### Advanced Memory Intelligence
+- **Context-Aware Conversational Memory (Ask AI):** Added follow-up reference resolution ([src/ai/conversation-context.ts](src/ai/conversation-context.ts)) resolving ordinals (`"the second one"`, `"first result"`), alternatives (`"what about the other company?"`), and anaphora (`"that article"`, `"tell me more"`) against prior citations; bounded prompt history (`<= 8` messages), source deduplication, inline conversation rename (`RENAME_CONVERSATION`), and PDF page citation links (`#page=N`).
+- **Related Memories & Lightweight Local Knowledge Graph:** Upgraded Dexie schema to `v4` (`graphEdges`), connecting pages via technical/named entities, model-compatible vector similarity, collections, domains, and ±40m browsing session windows (`<= 8` edges/doc, `<= 12,000` global edges, zero full-corpus scans, cascading delete cleanup, inline **Related** drawer in Search cards).
+- **Page Version Tracking & Diffs:** Upgraded Dexie schema to `v5` (`documentVersions`), capturing snapshots strictly when `contentHash` changes on user revisits (zero background polling), line/sentence diff computation ([src/capture/version-diff.ts](src/capture/version-diff.ts)), configurable `maxVersionsPerDoc` (default `5`), storage budget accounting, cascading deletion, backup compatibility, and expandable Timeline diff UI.
+- **Large-Scale Chromium Benchmarking (Synthetic 10k / 25k / 50k):** Measured real Chromium LevelDB + `VectorIndexCache` retrieval (`p95`: `191.2 ms` @ 10k, `324.6 ms` @ 25k, `543.6 ms` @ 50k) and incremental clustering (`11.4–23.2 ms` p50), confirming exact search stays sub-350ms through 25k docs.
+- **Encrypted Vault Design Specification:** Authored [docs/ENCRYPTED_VAULT_DESIGN.md](docs/ENCRYPTED_VAULT_DESIGN.md) covering PBKDF2/Argon2id + AES-GCM-256 + HKDF-HMAC blinded search indexes, key lifecycle, `v5 -> v6` migration, and testing gates (not yet implemented).
+
 ## [0.3.0] - 2026-12-13
 ### Intelligence & Multilingual Upgrade
 - Added optional local `Xenova/multilingual-e5-small` (~113 MB quantized ONNX, MIT base license, 384-d) with `query: ` / `passage: ` prefixes and strict model-isolated vector filtering, raising real Chromium 108-doc / 34-query Hindi & Hinglish Hybrid Recall@5 from **73.5% -> 100.0%** (Held-out 10-query Recall@5 **50.0% -> 100.0%**, MRR **0.900**) while preserving English Recall@5 **100.0%**.

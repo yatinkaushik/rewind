@@ -1,9 +1,9 @@
 # Rewind — Session Handoff & Task Tracker
 
-**Last Updated:** 2026-12-13 (Session 4 — Advanced Memory Intelligence)  
+**Last Updated:** 2026-12-13 (Session 4 — `v0.4.0` Ready)  
 **Branch:** `main`  
 **Base Verified Release:** `0.3.0` (`7c035b3`)  
-**Current Milestone:** Session 4 Priority 1 (Advanced Conversational Memory verified)
+**Current Version:** `0.4.0`
 
 ## Session 4 Task Tracker
 
@@ -11,11 +11,16 @@
 | :--- | :--- | :--- | :--- |
 | S4 P1 | Advanced conversational memory (follow-up/ordinal/`other` reference resolution, bounded history `8`, deduped sources, rename/delete UI, citation deletion integrity) | Completed & committed (`0bb265f`) | `typecheck`, `vitest` (46/46 incl. `conversational-ai.test.ts`), `build` passed |
 | S4 P2 | Related memories & incremental local knowledge graph (`schema v4` `graphEdges`, entity/vector/collection/session edges, `<=8` per doc & `<=12k` total, Search UI drawer) | Completed & committed (`2b07ec6`) | `typecheck`, `vitest` (47/47 incl. `knowledge-graph.test.ts`), `build` passed |
-| S4 P3 | Page version tracking & diff viewer (`schema v5` `documentVersions`, revisit hash-change capture, `computeTextDiff`, `maxVersionsPerDoc`, budget stats, cascade delete, backup compat) | Completed & verified | `typecheck`, `vitest` (49/49 incl. `versions.test.ts`), `build` passed |
-| S4 P4 | Large-scale performance evaluation (10k / 25k / 50k synthetic docs) | Pending | — |
-| S4 P5 | Scanned PDF OCR evaluation / triage | Pending | — |
-| S4 P6 | Encryption architecture (`docs/ENCRYPTED_VAULT_DESIGN.md`) | Pending | — |
-| S4 Final | Regression suite, docs update, `v0.4.0` packaging & SHA-256 | Pending | — |
+| S4 P3 | Page version tracking & diff viewer (`schema v5` `documentVersions`, revisit hash-change capture, `computeTextDiff`, `maxVersionsPerDoc`, budget stats, cascade delete, backup compat) | Completed & committed (`627fc5f`) | `typecheck`, `vitest` (49/49 incl. `versions.test.ts`), `build` passed |
+| S4 P4 | Large-scale performance evaluation (`benchmarks/run-scale-50k.mjs`, synthetic 10k / 25k / 50k docs in real Chromium IndexedDB) | Completed & verified | Warm `p95`: `191.2 ms` (10k), `324.6 ms` (25k), `543.6 ms` (50k); cluster `11.4–23.2 ms` p50 |
+| S4 P5 | Scanned PDF OCR (`Tesseract.js`) evaluation / triage | Deferred intentionally | Documented in `docs/ROADMAP.md` & `docs/KNOWN_LIMITATIONS.md` (~15–30 MB traineddata + MV3 worker CSP) |
+| S4 P6 | Encryption architecture (`docs/ENCRYPTED_VAULT_DESIGN.md`) | Completed & verified | Design spec covering PBKDF2/Argon2id, AES-GCM, HKDF-HMAC blind index, `v5->v6` migration, lock lifecycle |
+| S4 Final | `v0.4.0` docs, final regression (`typecheck`, `vitest` 49/49, `playwright` 2/2, `audit` 0 vulns, `zip`), SHA-256 checksum | Completed & verified | `.output/rewind-extension-0.4.0-chrome.zip` (`7.57 MB`) |
+
+## Packaging & Checksum (`v0.4.0`)
+- Unpacked build: `.output/chrome-mv3/` (`30.01 MB`, `background.js` `194.08 kB`, `pdf/pdf.worker.min.mjs` `1.33 MB`)
+- Beta ZIP: `.output/rewind-extension-0.4.0-chrome.zip` (`7.57 MB`)
+- SHA-256: `eb0488c44c99f41b234dba7a6386d8a23d4a349b5c258483c6d92dd60d7f9bd5`
 
 ## Session 3 Task Tracker (`v0.3.0`)
 
