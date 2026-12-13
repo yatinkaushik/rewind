@@ -15,7 +15,7 @@
 | S3 Phase 3 | PDF memory support (`pdfjs-dist` local legacy worker, local `.pdf` upload + cookieless public HTTP/S PDF fetch, page citations, scanned-PDF & password guards, cascading delete) | Completed & verified | `typecheck`, `vitest` (37/37 incl. `pdf.test.ts`), `build` (`29.84 MB`), `pnpm audit --prod` (`0` vulns) |
 | S3 Phase 4 | Browser omnibox (`rw`) integration (debounced keyword suggestions, XML escaping, stale-sequence cancellation, safe HTTP URL guard, `?q=` sidepanel fallback) | Completed & verified | `typecheck`, `vitest` (39/39 incl. `omnibox.test.ts`), `build` passed; native address bar needs manual smoke test |
 | S3 Phase 5 | Smart collections & incremental topic clustering (`schema v3` `collections`/`collectionItems`, incremental centroid updates, model-isolated clustering, merge/rename/search-inside UI) | Completed & verified | `typecheck`, `vitest` (41/41 incl. `collections.test.ts`), `build` passed |
-| S3 Phase 6 | Versioned portable backup & restore | Pending | — |
+| S3 Phase 6 | Portable versioned backup & restore (`rewind-backup` v1, optional embeddings & chats, prototype-pollution/URL guards, import preview, merge/skip, background re-index queue) | Completed & verified | `typecheck`, `vitest` (43/43 incl. `backup.test.ts`), `build` (`29.98 MB`) passed |
 | S3 Phase 7 | Browsing session reconstruction | Pending | — |
 | S3 Phase 8–14 | UI polish, optional P2 triage, docs, `v0.3.0` regression & packaging | Pending | — |
 

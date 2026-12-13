@@ -44,7 +44,7 @@ export type RuntimeRequest =
   | { type: 'GET_TIMELINE'; limit?: number; offset?: number; domain?: string; category?: PageCategory }
   | { type: 'DELETE_DOCUMENT'; documentId: string }
   | { type: 'CLEAR_ALL_DATA'; resetSettings?: boolean }
-  | { type: 'EXPORT_DATA' }
+  | { type: 'EXPORT_DATA'; includeEmbeddings?: boolean; includeConversations?: boolean }
   | { type: 'GET_STORAGE_STATS' }
   | { type: 'GET_MODEL_STATUS' }
   | { type: 'WARMUP_EMBEDDINGS' }
@@ -195,7 +195,6 @@ export function validateRuntimeRequest(raw: unknown): RuntimeRequest | null {
     case 'GET_RECORDING_STATE':
     case 'GET_SETTINGS':
     case 'GET_BLOCKED_DOMAINS':
-    case 'EXPORT_DATA':
     case 'GET_STORAGE_STATS':
     case 'GET_MODEL_STATUS':
     case 'WARMUP_EMBEDDINGS':
@@ -205,6 +204,14 @@ export function validateRuntimeRequest(raw: unknown): RuntimeRequest | null {
     case 'TRIGGER_QUEUE_PROCESSING':
     case 'CLEAR_GEMINI_API_KEY':
       return { type: raw.type } as RuntimeRequest;
+
+    case 'EXPORT_DATA':
+      return {
+        type: 'EXPORT_DATA',
+        includeEmbeddings: Boolean(raw.includeEmbeddings),
+        includeConversations:
+          raw.includeConversations === undefined ? true : Boolean(raw.includeConversations),
+      };
 
     case 'SET_GEMINI_API_KEY': {
       if (typeof raw.apiKey !== 'string' || raw.apiKey.trim().length > 512) return null;

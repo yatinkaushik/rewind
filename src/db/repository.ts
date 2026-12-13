@@ -19,6 +19,7 @@ import type {
   StorageStats,
   VisitRecord,
 } from '@/types/domain';
+import { createPortableBackup } from './backup';
 import { DEFAULT_SETTINGS, initializeDatabaseMetadata, type RewindDatabase } from './schema';
 
 export interface UpsertCapturedPageInput {
@@ -888,33 +889,16 @@ export class RewindRepository {
   }
 
   /**
-   * Exports user data safely as JSON. Never includes API keys or raw internal jobs.
+   * Exports user data safely as versioned JSON. Never includes API keys or internal job locks.
    */
-  async exportDataSafe(): Promise<Record<string, unknown>> {
-    const [settings, documents, visits, blockedDomains, conversations, messages] = await Promise.all([
-      this.getSettings(),
-      this.db.documents.toArray(),
-      this.db.visits.toArray(),
-      this.db.blockedDomains.toArray(),
-      this.db.conversations.toArray(),
-      this.db.messages.toArray(),
-    ]);
-
-    const { geminiApiKey: _redactedApiKey, ...safeSettings } = settings;
-
-    return {
-      exportedAt: new Date().toISOString(),
-      schemaVersion: 3,
-      settings: {
-        ...safeSettings,
-        hasGeminiApiKey: Boolean(_redactedApiKey),
-      },
-      blockedDomains,
-      documents,
-      visits,
-      conversations,
-      messages,
-    };
+  async exportDataSafe(
+    options: { includeEmbeddings?: boolean; includeConversations?: boolean } = {},
+  ): Promise<Record<string, unknown>> {
+    const backup = await createPortableBackup(this.db, {
+      includeEmbeddings: Boolean(options.includeEmbeddings),
+      includeConversations: options.includeConversations ?? true,
+    });
+    return backup as unknown as Record<string, unknown>;
   }
 
   async listCollections(): Promise<CollectionRecord[]> {

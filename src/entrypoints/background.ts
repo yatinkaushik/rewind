@@ -610,7 +610,10 @@ export default defineBackground(() => {
           }
 
           case 'EXPORT_DATA': {
-            const exported = await repo.exportDataSafe();
+            const exported = await repo.exportDataSafe({
+              includeEmbeddings: req.includeEmbeddings,
+              includeConversations: req.includeConversations,
+            });
             sendResponse({ ok: true, data: exported } satisfies RuntimeResponse);
             return;
           }
@@ -622,6 +625,7 @@ export default defineBackground(() => {
           }
 
           case 'TRIGGER_QUEUE_PROCESSING': {
+            vectorCache.invalidate();
             const result = await queue.processAvailableJobs(20);
             sendResponse({ ok: true, data: result } satisfies RuntimeResponse);
             return;

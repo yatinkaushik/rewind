@@ -96,7 +96,7 @@ interface RewindState {
   syncAutoCollections: () => Promise<number>;
   importHistory: (daysBack?: number) => Promise<{ imported: number; skippedExisting: number }>;
   indexPdfPayload: (payload: IndexPdfPayload) => Promise<{ documentId: string; chunkCount: number }>;
-  exportData: () => Promise<Record<string, unknown>>;
+  exportData: (opts?: { includeEmbeddings?: boolean; includeConversations?: boolean }) => Promise<Record<string, unknown>>;
   clearAllData: (resetSettings?: boolean) => Promise<void>;
 }
 
@@ -513,8 +513,12 @@ export const useRewindStore = create<RewindState>((set, get) => ({
     return res;
   },
 
-  exportData: async () => {
-    return sendRuntimeMessage<Record<string, unknown>>({ type: 'EXPORT_DATA' });
+  exportData: async (opts = {}) => {
+    return sendRuntimeMessage<Record<string, unknown>>({
+      type: 'EXPORT_DATA',
+      includeEmbeddings: opts.includeEmbeddings,
+      includeConversations: opts.includeConversations,
+    });
   },
 
   clearAllData: async (resetSettings = false) => {

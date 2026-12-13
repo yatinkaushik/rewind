@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Cpu,
   Download,
@@ -7,9 +7,17 @@ import {
   RotateCcw,
   Shield,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import { EMBEDDING_MODEL_REGISTRY, getEmbeddingModelSpec } from '@/ai/constants';
+import {
+  parseAndPreviewBackup,
+  restorePortableBackup,
+  type BackupPreviewSummary,
+} from '@/db/backup';
+import { getDb } from '@/db/schema';
+import { sendRuntimeMessage } from '@/lib/messaging';
 import { useRewindStore } from '@/state/useRewindStore';
 import type { ThemePreference } from '@/types/domain';
 
@@ -45,6 +53,13 @@ export const SettingsView: React.FC = () => {
   const [persistKey, setPersistKey] = useState(Boolean(settings?.persistGeminiKeyLocally));
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
+  const [exportIncludeEmbeddings, setExportIncludeEmbeddings] = useState(false);
+  const [exportIncludeChats, setExportIncludeChats] = useState(true);
+  const [backupPreview, setBackupPreview] = useState<BackupPreviewSummary | null>(null);
+  const [isRestoring, setIsRestoring] = useState(false);
+  const [restoreProgress, setRestoreProgress] = useState<string | null>(null);
+  const restoreAbortRef = useRef<AbortController | null>(null);
+  const backupFileRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     void refreshStatsAndModel();
@@ -87,15 +102,60 @@ export const SettingsView: React.FC = () => {
   };
 
   const handleExport = async () => {
-    const data = await exportData();
+    const data = await exportData({
+      includeEmbeddings: exportIncludeEmbeddings,
+      includeConversations: exportIncludeChats,
+    });
     const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `rewind-export-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `rewind-backup-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
-    setStatusNote('Exported JSON archive (API keys excluded).');
+    setStatusNote('Exported portable backup JSON (API keys excluded).');
+  };
+
+  const handleBackupFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.size > 50 * 1024 * 1024) {
+      setStatusNote('Backup file exceeds 50 MB limit.');
+      return;
+    }
+    const text = await file.text();
+    const preview = parseAndPreviewBackup(text);
+    setBackupPreview(preview);
+    if (backupFileRef.current) backupFileRef.current.value = '';
+  };
+
+  const handleRunRestore = async (mode: 'merge' | 'skip_existing') => {
+    if (!backupPreview?.valid || !backupPreview.payload) return;
+    const ctrl = new AbortController();
+    restoreAbortRef.current = ctrl;
+    setIsRestoring(true);
+    setRestoreProgress('Validating & restoring memories…');
+    try {
+      const res = await restorePortableBackup(getDb(), backupPreview.payload, {
+        mode,
+        includeConversations: backupPreview.includesConversations,
+        signal: ctrl.signal,
+        onProgress: (pct, msg) => setRestoreProgress(`${pct}% — ${msg}`),
+      });
+      await sendRuntimeMessage({ type: 'TRIGGER_QUEUE_PROCESSING' }).catch(() => undefined);
+      await refreshStatsAndModel();
+      setBackupPreview(null);
+      setRestoreProgress(null);
+      setStatusNote(
+        res.cancelled
+          ? `Restore cancelled after ${res.restoredDocuments} page(s).`
+          : `Restored ${res.restoredDocuments} page(s), ${res.restoredCollections} collection(s), ${res.queuedReindexJobs} queued for semantic re-indexing (${res.skippedExisting} preserved).`,
+      );
+    } catch (err) {
+      setStatusNote(err instanceof Error ? err.message : 'Backup restore failed.');
+    } finally {
+      setIsRestoring(false);
+    }
   };
 
   const handleSaveCloudConfig = async () => {
@@ -436,27 +496,124 @@ export const SettingsView: React.FC = () => {
         </div>
       </section>
 
-      {/* Data Management */}
-      <section className="rounded-lg border border-[var(--rw-border)] bg-[var(--rw-surface)] p-3 space-y-2">
-        <h2 className="text-sm font-semibold">Data & History</h2>
-        <div className="grid grid-cols-2 gap-2">
+      {/* Data Management & Portable Backup */}
+      <section className="rounded-lg border border-[var(--rw-border)] bg-[var(--rw-surface)] p-3 space-y-2.5">
+        <h2 className="text-sm font-semibold">Backup, Restore & History</h2>
+        <p className="text-[11px] text-[var(--rw-text-muted)] leading-relaxed">
+          Exported backups contain plain-text titles, URLs, and captured text (sensitive! Store securely). API keys and tokens are always excluded.
+        </p>
+
+        <div className="space-y-1 text-[11px]">
+          <label className="flex items-center gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={exportIncludeEmbeddings}
+              onChange={(e) => setExportIncludeEmbeddings(e.target.checked)}
+            />
+            <span>Include vector embeddings (larger file, instant restore)</span>
+          </label>
+          <label className="flex items-center gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={exportIncludeChats}
+              onChange={(e) => setExportIncludeChats(e.target.checked)}
+            />
+            <span>Include Ask AI conversation history</span>
+          </label>
+        </div>
+
+        <div className="grid grid-cols-3 gap-1.5">
           <button
             type="button"
             onClick={() => void handleImportHistory()}
-            className="flex items-center justify-center gap-1.5 py-2 px-2 rounded border border-[var(--rw-border)] hover:bg-[var(--rw-surface-muted)] cursor-pointer"
+            className="flex items-center justify-center gap-1 py-2 px-1.5 rounded border border-[var(--rw-border)] hover:bg-[var(--rw-surface-muted)] cursor-pointer text-[11px]"
           >
-            <History className="w-3.5 h-3.5" />
-            Import History
+            <History className="w-3.5 h-3.5 shrink-0" />
+            <span>History</span>
           </button>
           <button
             type="button"
             onClick={() => void handleExport()}
-            className="flex items-center justify-center gap-1.5 py-2 px-2 rounded border border-[var(--rw-border)] hover:bg-[var(--rw-surface-muted)] cursor-pointer"
+            className="flex items-center justify-center gap-1 py-2 px-1.5 rounded border border-[var(--rw-border)] hover:bg-[var(--rw-surface-muted)] cursor-pointer text-[11px]"
           >
-            <Download className="w-3.5 h-3.5" />
-            Export JSON
+            <Download className="w-3.5 h-3.5 shrink-0" />
+            <span>Export</span>
           </button>
+          <label className="flex items-center justify-center gap-1 py-2 px-1.5 rounded border border-[var(--rw-border)] hover:bg-[var(--rw-surface-muted)] cursor-pointer text-[11px]">
+            <Upload className="w-3.5 h-3.5 shrink-0" />
+            <span>Restore</span>
+            <input
+              ref={backupFileRef}
+              type="file"
+              accept="application/json,.json"
+              onChange={(e) => void handleBackupFileSelected(e)}
+              className="hidden"
+            />
+          </label>
         </div>
+
+        {backupPreview && (
+          <div className="p-2.5 rounded border border-[var(--rw-border)] bg-[var(--rw-bg)] space-y-2 text-[11px]">
+            {!backupPreview.valid ? (
+              <div className="space-y-1 text-red-600 dark:text-red-400">
+                <p className="font-semibold">Invalid backup file</p>
+                {backupPreview.errors.map((err) => (
+                  <p key={err}>{err}</p>
+                ))}
+                <button
+                  type="button"
+                  onClick={() => setBackupPreview(null)}
+                  className="underline cursor-pointer text-[var(--rw-text-muted)]"
+                >
+                  Dismiss
+                </button>
+              </div>
+            ) : (
+              <>
+                <div className="font-medium">
+                  Backup preview ({backupPreview.exportedAt.slice(0, 10)})
+                </div>
+                <p className="text-[var(--rw-text-muted)]">
+                  {backupPreview.counts.documents} pages · {backupPreview.counts.visits} visits ·{' '}
+                  {backupPreview.counts.collections} collections · {backupPreview.counts.embeddings} vectors
+                </p>
+                {backupPreview.warnings.map((w) => (
+                  <p key={w} className="text-amber-700 dark:text-amber-400">
+                    {w}
+                  </p>
+                ))}
+                {restoreProgress && <p className="text-[var(--rw-text-muted)]">{restoreProgress}</p>}
+                <div className="flex flex-wrap gap-1.5">
+                  <button
+                    type="button"
+                    disabled={isRestoring}
+                    onClick={() => void handleRunRestore('merge')}
+                    className="flex-1 py-1.5 px-2 rounded bg-[var(--rw-accent)] text-[var(--rw-accent-fg)] font-medium disabled:opacity-50 cursor-pointer"
+                  >
+                    Merge Missing
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isRestoring}
+                    onClick={() => setBackupPreview(null)}
+                    className="px-2 py-1.5 rounded border border-[var(--rw-border)] cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                  {isRestoring && (
+                    <button
+                      type="button"
+                      onClick={() => restoreAbortRef.current?.abort()}
+                      className="px-2 py-1.5 rounded border border-red-400 text-red-600 cursor-pointer"
+                    >
+                      Abort
+                    </button>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        )}
 
         {!confirmReset ? (
           <button
