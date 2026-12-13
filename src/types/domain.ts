@@ -189,6 +189,7 @@ export interface SearchResult {
   semanticScore: number;
   snippet: string;
   matchedTerms: string[];
+  matchReasons?: string[];
   matchSource: 'hybrid' | 'keyword' | 'semantic';
 }
 

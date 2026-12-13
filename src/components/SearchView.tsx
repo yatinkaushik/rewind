@@ -436,14 +436,22 @@ export const SearchView: React.FC = () => {
                 <HighlightedText text={res.snippet} terms={res.matchedTerms} />
               </p>
 
-              <div className="mt-2 flex items-center justify-between gap-2 text-[10px] text-[var(--rw-text-muted)]">
-                <div className="flex items-center gap-1.5">
+              <div className="mt-2 flex items-center justify-between gap-2 text-[10px] text-[var(--rw-text-muted)] flex-wrap">
+                <div className="flex items-center gap-1.5 flex-wrap">
                   <span className="px-1.5 py-0.5 rounded bg-[var(--rw-surface-muted)] capitalize">
                     {res.document.category}
                   </span>
                   <span className="px-1.5 py-0.5 rounded bg-[var(--rw-surface-muted)]">
                     {indexingLabel(res.document.indexingStatus)}
                   </span>
+                  {res.matchReasons?.slice(0, 2).map((reason) => (
+                    <span
+                      key={reason}
+                      className="px-1.5 py-0.5 rounded border border-[var(--rw-border)] text-[var(--rw-text-muted)]"
+                    >
+                      {reason}
+                    </span>
+                  ))}
                 </div>
                 {res.document.visitCount > 1 && (
                   <span>{res.document.visitCount} visits</span>

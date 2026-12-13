@@ -1,3 +1,4 @@
+import { DEFAULT_EMBEDDING_MODEL, getEmbeddingModelSpec } from '@/ai/constants';
 import type { RewindDatabase } from '@/db/schema';
 import { normalizeDomainRule } from '@/privacy/sensitive-rules';
 import type { DocumentRecord, SearchFilters } from '@/types/domain';
@@ -137,6 +138,8 @@ export async function executeHybridSearch(
     options.embedQuery ? options.embedQuery(searchText).catch(() => null) : Promise.resolve(null),
   ]);
 
+  const activeModelId = options.modelId ?? DEFAULT_EMBEDDING_MODEL;
+  const modelSpec = getEmbeddingModelSpec(activeModelId);
   let semanticHits = [] as Awaited<ReturnType<typeof searchSemanticVectors>>;
   let usedSemantic = false;
 
@@ -144,7 +147,7 @@ export async function executeHybridSearch(
     semanticHits = await searchSemanticVectors(db, queryVector, {
       candidateDocIds: filterSet,
       cache: options.vectorCache,
-      minScore: 0.22,
+      minScore: modelSpec.minSemanticScore,
       modelId: options.modelId,
     });
     usedSemantic = semanticHits.length > 0;
@@ -183,6 +186,10 @@ export async function executeHybridSearch(
     chunkTextById,
     queryTerms,
     categoryBoosts: parsed.categoryBoosts,
+    exactPhrases: parsed.exactPhrases,
+    entityHints: parsed.entityHints,
+    softTimeWindow: parsed.softTimeWindow,
+    semanticOnlyMinScore: modelSpec.minSemanticScore,
     k: 60,
     now,
   });

@@ -1,5 +1,6 @@
 import type { DocumentRecord, PageCategory } from '@/types/domain';
 import type { Bm25Match } from './bm25';
+import type { SoftTimeWindow } from './query-parser';
 import type { VectorSearchHit } from './vector';
 
 export interface RrfFusionInput {
@@ -9,6 +10,10 @@ export interface RrfFusionInput {
   chunkTextById: Map<string, string>;
   queryTerms: string[];
   categoryBoosts?: PageCategory[];
+  exactPhrases?: string[];
+  entityHints?: string[];
+  softTimeWindow?: SoftTimeWindow;
+  semanticOnlyMinScore?: number;
   k?: number;
   now?: number;
 }
@@ -20,6 +25,7 @@ export interface FusedCandidate {
   semanticScore: number;
   snippet: string;
   matchedTerms: string[];
+  matchReasons?: string[];
   matchSource: 'hybrid' | 'keyword' | 'semantic';
 }
 
@@ -54,14 +60,18 @@ export function extractBestSnippet(
 }
 
 /**
- * Combines BM25 keyword rankings and cosine semantic rankings using
- * Reciprocal Rank Fusion (k = 60 by default), augmented with gentle
- * recency, visit frequency, title overlap, and soft category boosts.
+ * Combines BM25 keyword rankings and dense vector semantic rankings using
+ * Reciprocal Rank Fusion (k = 60 by default), enhanced with query-coverage
+ * scaling, title/phrase/entity signals, soft time-of-day hints, recency, and
+ * calibrated semantic confidence gating.
  */
 export function fuseResultsRrf(input: RrfFusionInput): FusedCandidate[] {
   const k = input.k ?? 60;
   const now = input.now ?? Date.now();
   const catBoostSet = new Set(input.categoryBoosts ?? []);
+  const exactPhrases = input.exactPhrases ?? [];
+  const entityHints = input.entityHints ?? [];
+  const semanticOnlyFloor = input.semanticOnlyMinScore ?? 0;
 
   const kwRank = new Map<string, { rank: number; match: Bm25Match }>();
   input.keywordHits.forEach((m, idx) => {
@@ -75,6 +85,7 @@ export function fuseResultsRrf(input: RrfFusionInput): FusedCandidate[] {
 
   const allDocIds = new Set<string>([...kwRank.keys(), ...semRank.keys()]);
   const fused: FusedCandidate[] = [];
+  const totalQueryTerms = Math.max(1, input.queryTerms.length);
 
   for (const docId of allDocIds) {
     const doc = input.documentsById.get(docId);
@@ -83,20 +94,79 @@ export function fuseResultsRrf(input: RrfFusionInput): FusedCandidate[] {
     const kw = kwRank.get(docId);
     const sem = semRank.get(docId);
 
-    const kwRrf = kw ? 1 / (k + kw.rank) : 0;
+    // Gate pure-semantic tails below model-calibrated confidence floor
+    if (!kw && sem && sem.hit.score < semanticOnlyFloor) {
+      continue;
+    }
+
+    const kwCoverage = kw ? kw.match.matchedTerms.length / totalQueryTerms : 0;
+    const kwScale = kw ? 0.65 + 0.35 * Math.min(1, kwCoverage) : 0;
+    const kwRrf = kw ? (1 / (k + kw.rank)) * kwScale : 0;
     const semRrf = sem ? 1 / (k + sem.rank) : 0;
 
-    // Gentle recency signal (decays smoothly over 30 days, max +10% of single RRF rank)
+    const titleLower = doc.title.toLowerCase();
+    const domainLower = doc.domain.toLowerCase();
+    const bodyLower = (doc.text || doc.description || '').toLowerCase();
+
+    // Title term overlap boost
+    let titleMatches = 0;
+    for (const qt of input.queryTerms) {
+      if (qt.length >= 2 && titleLower.includes(qt.toLowerCase())) {
+        titleMatches++;
+      }
+    }
+    const titleSignal = input.queryTerms.length > 0 ? 0.0042 * (titleMatches / totalQueryTerms) : 0;
+
+    // Exact quoted phrase or strong entity hint boost
+    let phraseSignal = 0;
+    let hasExactPhrase = false;
+    for (const phrase of exactPhrases) {
+      if (titleLower.includes(phrase)) {
+        phraseSignal += 0.0075;
+        hasExactPhrase = true;
+      } else if (bodyLower.includes(phrase)) {
+        phraseSignal += 0.0038;
+        hasExactPhrase = true;
+      }
+    }
+
+    let entityHits = 0;
+    for (const entity of entityHints) {
+      if (titleLower.includes(entity) || domainLower.includes(entity)) {
+        entityHits++;
+      }
+    }
+    const entitySignal = Math.min(0.0064, entityHits * 0.0032);
+
+    // Gentle recency signal (decays smoothly over 30 days)
     const ageDays = Math.max(0, (now - doc.lastVisitedAt) / (24 * 60 * 60 * 1000));
     const recencySignal = 0.0018 * Math.exp(-ageDays / 30);
 
-    // Gentle visit frequency signal
+    // Soft local time-of-day window signal (e.g., standalone "before lunch")
+    let timeWindowSignal = 0;
+    if (input.softTimeWindow) {
+      const hour = new Date(doc.lastVisitedAt).getHours();
+      if (hour >= input.softTimeWindow.startHour && hour < input.softTimeWindow.endHour) {
+        timeWindowSignal = 0.0014;
+      }
+    }
+
+    // Gentle visit frequency & category signals
     const visitSignal = 0.0006 * Math.min(5, Math.log1p(doc.visitCount));
-
-    // Soft category match signal
     const catSignal = catBoostSet.has(doc.category) ? 0.0012 : 0;
+    const contentRichSignal = doc.indexingStatus === 'metadata_only' ? 0 : 0.0004;
 
-    const score = kwRrf + semRrf + recencySignal + visitSignal + catSignal;
+    const score =
+      kwRrf +
+      semRrf +
+      titleSignal +
+      phraseSignal +
+      entitySignal +
+      recencySignal +
+      timeWindowSignal +
+      visitSignal +
+      catSignal +
+      contentRichSignal;
 
     const bestChunkText = sem ? input.chunkTextById.get(sem.hit.bestChunkId) : undefined;
     const matchedTerms = kw?.match.matchedTerms ?? [];
@@ -109,6 +179,16 @@ export function fuseResultsRrf(input: RrfFusionInput): FusedCandidate[] {
     const matchSource: FusedCandidate['matchSource'] =
       kw && sem ? 'hybrid' : sem ? 'semantic' : 'keyword';
 
+    const matchReasons: string[] = [];
+    if (hasExactPhrase) matchReasons.push('Exact phrase');
+    if (titleMatches > 0) matchReasons.push('Title match');
+    if (entityHits > 0) matchReasons.push('Entity/domain');
+    if (sem && !kw) matchReasons.push('Semantic concept');
+    else if (kw && sem) matchReasons.push('Keyword + semantic');
+    if (timeWindowSignal > 0 && input.softTimeWindow) {
+      matchReasons.push(`Opened ${input.softTimeWindow.label}`);
+    }
+
     fused.push({
       document: doc,
       score,
@@ -116,10 +196,16 @@ export function fuseResultsRrf(input: RrfFusionInput): FusedCandidate[] {
       semanticScore: sem?.hit.score ?? 0,
       snippet,
       matchedTerms,
+      matchReasons: matchReasons.slice(0, 3),
       matchSource,
     });
   }
 
-  fused.sort((a, b) => b.score - a.score);
+  fused.sort(
+    (a, b) =>
+      b.score - a.score ||
+      b.document.lastVisitedAt - a.document.lastVisitedAt ||
+      a.document.id.localeCompare(b.document.id),
+  );
   return fused;
 }

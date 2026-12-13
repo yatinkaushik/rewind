@@ -63,6 +63,25 @@ describe('Tokenizer & Query Parser', () => {
     expect(q2.extractedFilters.domain).toBe('docs.docker.com');
     expect(q2.extractedFilters.dateFrom).toBeDefined();
     expect(q2.cleanedQuery).toContain('Docker storage');
+
+    const hinglish = parseNaturalLanguageQuery('kal wali "Python asyncio" documentation', fixedNow);
+    expect(hinglish.hasExplicitDateFilter).toBe(true);
+    expect(hinglish.extractedFilters.dateFrom).toBe(new Date('2026-12-12T00:00:00').getTime());
+    expect(hinglish.extractedFilters.dateTo).toBe(new Date('2026-12-12T23:59:59.999').getTime());
+    expect(hinglish.exactPhrases).toContain('python asyncio');
+    expect(hinglish.cleanedQuery).toContain('Python asyncio');
+
+    const range = parseNaturalLanguageQuery(
+      'Kubernetes between 2026-12-01 and 2026-12-05',
+      fixedNow,
+    );
+    expect(range.extractedFilters.dateFrom).toBe(new Date(2026, 11, 1, 0, 0, 0, 0).getTime());
+    expect(range.extractedFilters.dateTo).toBe(new Date(2026, 11, 5, 23, 59, 59, 999).getTime());
+
+    // Standalone "before lunch" must attach a soft time window without hard date exclusion
+    const softWindow = parseNaturalLanguageQuery('That article I opened before lunch', fixedNow);
+    expect(softWindow.hasExplicitDateFilter).toBe(false);
+    expect(softWindow.softTimeWindow).toEqual({ startHour: 0, endHour: 13, label: 'before lunch' });
   });
 });
 
@@ -103,6 +122,18 @@ describe('Vector Math & RRF Fusion', () => {
     expect(fused).toHaveLength(2);
     expect(fused[0]!.document.id).toBe('d1');
     expect(fused[0]!.matchSource).toBe('hybrid');
+    expect(fused[0]!.matchReasons?.length).toBeGreaterThan(0);
+
+    // Pure-semantic hits below calibrated noise threshold must be filtered cleanly
+    const gated = fuseResultsRrf({
+      keywordHits: [],
+      semanticHits: [{ documentId: 'd2', bestChunkId: 'd2#0', score: 0.61 }],
+      documentsById: docs,
+      chunkTextById: new Map([['d2#0', d2.text]]),
+      queryTerms: ['unrelated'],
+      semanticOnlyMinScore: 0.72,
+    });
+    expect(gated).toHaveLength(0);
   });
 });
 

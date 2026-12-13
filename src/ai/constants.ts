@@ -13,6 +13,7 @@ export interface EmbeddingModelSpec {
   languages: string;
   queryPrefix: string;
   passagePrefix: string;
+  minSemanticScore: number;
 }
 
 export const EMBEDDING_MODEL_REGISTRY: Record<string, EmbeddingModelSpec> = {
@@ -27,6 +28,7 @@ export const EMBEDDING_MODEL_REGISTRY: Record<string, EmbeddingModelSpec> = {
     languages: 'English',
     queryPrefix: '',
     passagePrefix: '',
+    minSemanticScore: 0.25,
   },
   'Xenova/multilingual-e5-small': {
     id: 'Xenova/multilingual-e5-small',
@@ -40,6 +42,7 @@ export const EMBEDDING_MODEL_REGISTRY: Record<string, EmbeddingModelSpec> = {
     languages: '100+ languages (English, Hindi, Hinglish, etc.)',
     queryPrefix: 'query: ',
     passagePrefix: 'passage: ',
+    minSemanticScore: 0.72,
   },
 };
 
@@ -56,6 +59,7 @@ export function getEmbeddingModelSpec(modelId: string): EmbeddingModelSpec {
       languages: 'Unknown',
       queryPrefix: '',
       passagePrefix: '',
+      minSemanticScore: 0.25,
     }
   );
 }
