@@ -1,11 +1,14 @@
 import { tokenizeText } from '@/search/tokenizer';
 import type { ChatMessageRecord, Citation, SearchResult } from '@/types/domain';
+import { deduplicateRetrievedResults } from './conversation-context';
 import { sanitizeUntrustedContextText } from './prompt-guard';
 
 export interface ExtractiveAnswerInput {
   question: string;
   retrievedResults: SearchResult[];
   priorMessages?: ChatMessageRecord[];
+  preferredDocumentIds?: string[];
+  resolvedReferenceLabel?: string;
 }
 
 export interface GroundedAnswerOutput {
@@ -40,7 +43,8 @@ function scoreSentenceRelevance(sentence: string, queryTerms: string[]): number 
  * without requiring a generative LLM or external API key.
  */
 export function synthesizeExtractiveAnswer(input: ExtractiveAnswerInput): GroundedAnswerOutput {
-  const { question, retrievedResults } = input;
+  const { question, preferredDocumentIds, resolvedReferenceLabel } = input;
+  const retrievedResults = deduplicateRetrievedResults(input.retrievedResults);
 
   if (retrievedResults.length === 0) {
     return {
@@ -52,11 +56,23 @@ export function synthesizeExtractiveAnswer(input: ExtractiveAnswerInput): Ground
   }
 
   const queryTerms = Array.from(new Set(tokenizeText(question)));
-  const topResults = retrievedResults.slice(0, 4);
+  const preferredSet = new Set(preferredDocumentIds ?? []);
 
-  // Verify at least minimal lexical or semantic signal exists
+  // Keep preferred resolved follow-up documents first when present
+  const ordered =
+    preferredSet.size > 0
+      ? [
+          ...retrievedResults.filter((r) => preferredSet.has(r.document.id)),
+          ...retrievedResults.filter((r) => !preferredSet.has(r.document.id)),
+        ]
+      : retrievedResults;
+
+  const isSingleTargetFollowUp = preferredSet.size === 1 && ordered.some((r) => preferredSet.has(r.document.id));
+  const topResults = isSingleTargetFollowUp ? ordered.slice(0, 2) : ordered.slice(0, 4);
+
+  // Verify at least minimal lexical or semantic signal exists (skip check when explicitly referencing a prior citation)
   const bestResult = topResults[0]!;
-  if (bestResult.keywordScore === 0 && bestResult.semanticScore < 0.18) {
+  if (!preferredSet.has(bestResult.document.id) && bestResult.keywordScore === 0 && bestResult.semanticScore < 0.18) {
     return {
       answer:
         'Your saved browsing memories do not appear to contain strong enough evidence to answer this reliably. Here are the closest pages if you want to inspect them manually, or try rephrasing with specific keywords.',
@@ -81,17 +97,20 @@ export function synthesizeExtractiveAnswer(input: ExtractiveAnswerInput): Ground
     const rawBody = result.document.text || result.snippet || result.document.description;
     const sentences = splitSentences(rawBody);
 
-    let bestSentence = result.snippet;
-    let bestScore = -1;
-    for (const s of sentences.slice(0, 60)) {
-      const sc = scoreSentenceRelevance(s, queryTerms);
-      if (sc > bestScore) {
-        bestScore = sc;
-        bestSentence = s;
-      }
-    }
+    const rankedSentences = sentences
+      .slice(0, 80)
+      .map((s) => ({ s, score: scoreSentenceRelevance(s, queryTerms) }))
+      .sort((a, b) => b.score - a.score);
 
-    const cleanSummary = sanitizeUntrustedContextText(bestSentence, 260).sanitized;
+    const chosenSentences: string[] = [];
+    const maxSentences = isSingleTargetFollowUp && idx === 0 ? 2 : 1;
+    for (const item of rankedSentences) {
+      if (chosenSentences.length >= maxSentences) break;
+      if (!chosenSentences.includes(item.s)) chosenSentences.push(item.s);
+    }
+    const rawExtract = chosenSentences.length > 0 ? chosenSentences.join(' ') : result.snippet;
+
+    const cleanSummary = sanitizeUntrustedContextText(rawExtract, 360).sanitized;
     const cleanTitle = sanitizeUntrustedContextText(result.document.title, 120).sanitized;
     const dateLabel = new Date(result.document.lastVisitedAt).toLocaleDateString(undefined, {
       month: 'short',
@@ -111,8 +130,9 @@ export function synthesizeExtractiveAnswer(input: ExtractiveAnswerInput): Ground
     });
   });
 
-  const intro =
-    topResults.length === 1
+  const intro = resolvedReferenceLabel
+    ? `Following up on **${sanitizeUntrustedContextText(resolvedReferenceLabel, 90).sanitized}** from your local browsing memory:`
+    : topResults.length === 1
       ? 'Based on 1 matching page in your local browsing memory:'
       : `Based on ${topResults.length} matching pages in your local browsing memory:`;
 

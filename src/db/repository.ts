@@ -888,6 +888,20 @@ export class RewindRepository {
     });
   }
 
+  async renameConversation(conversationId: string, rawTitle: string): Promise<ConversationRecord | null> {
+    const title = rawTitle.trim().slice(0, 100);
+    if (!title) throw new Error('Conversation title cannot be empty.');
+    const existing = await this.db.conversations.get(conversationId);
+    if (!existing) return null;
+    const updated: ConversationRecord = {
+      ...existing,
+      title,
+      updatedAt: Date.now(),
+    };
+    await this.db.conversations.put(updated);
+    return updated;
+  }
+
   /**
    * Exports user data safely as versioned JSON. Never includes API keys or internal job locks.
    */

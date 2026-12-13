@@ -1,4 +1,5 @@
 import type { ChatMessageRecord, Citation, SearchResult } from '@/types/domain';
+import { boundConversationHistory, deduplicateRetrievedResults } from './conversation-context';
 import { buildGroundedContextBlock } from './prompt-guard';
 import type { GroundedAnswerOutput } from './extractive-qa';
 
@@ -34,7 +35,8 @@ export async function generateGeminiGroundedAnswer(
     throw new Error('Gemini API key is required for cloud AI mode.');
   }
 
-  if (options.retrievedResults.length === 0) {
+  const dedupedResults = deduplicateRetrievedResults(options.retrievedResults);
+  if (dedupedResults.length === 0) {
     return {
       answer:
         "I couldn't find any saved pages in your Rewind memory matching that question, so no context was sent to Gemini.",
@@ -43,7 +45,7 @@ export async function generateGeminiGroundedAnswer(
     };
   }
 
-  const topResults = options.retrievedResults.slice(0, MAX_CONTEXT_SOURCES);
+  const topResults = dedupedResults.slice(0, MAX_CONTEXT_SOURCES);
   const sources = topResults.map((r, idx) => ({
     index: idx + 1,
     title: r.document.title,
@@ -55,8 +57,7 @@ export async function generateGeminiGroundedAnswer(
 
   const { contextText } = buildGroundedContextBlock(sources);
 
-  const recentHistory = (options.priorMessages ?? [])
-    .slice(-4)
+  const recentHistory = boundConversationHistory(options.priorMessages ?? [], 8)
     .map((m) => `${m.role === 'user' ? 'User' : 'Assistant'}: ${m.content.slice(0, 400)}`)
     .join('\n');
 
@@ -130,6 +131,7 @@ export async function generateGeminiGroundedAnswer(
       domain: r.document.domain,
       snippet: r.snippet,
       visitedAt: r.document.lastVisitedAt,
+      pageNumber: r.pageNumber,
     }));
 
     const insufficientEvidence =

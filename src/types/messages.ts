@@ -58,6 +58,7 @@ export type RuntimeRequest =
     }
   | { type: 'LIST_CONVERSATIONS' }
   | { type: 'GET_CONVERSATION_MESSAGES'; conversationId: string }
+  | { type: 'RENAME_CONVERSATION'; conversationId: string; title: string }
   | { type: 'DELETE_CONVERSATION'; conversationId: string }
   | { type: 'LIST_COLLECTIONS' }
   | { type: 'GET_COLLECTION_DOCUMENTS'; collectionId: string }
@@ -121,6 +122,7 @@ const VALID_TYPES = new Set<string>([
   'ASK_AI',
   'LIST_CONVERSATIONS',
   'GET_CONVERSATION_MESSAGES',
+  'RENAME_CONVERSATION',
   'DELETE_CONVERSATION',
   'LIST_COLLECTIONS',
   'GET_COLLECTION_DOCUMENTS',
@@ -405,6 +407,23 @@ export function validateRuntimeRequest(raw: unknown): RuntimeRequest | null {
     case 'DELETE_CONVERSATION': {
       if (typeof raw.conversationId !== 'string' || raw.conversationId.length === 0) return null;
       return { type: raw.type, conversationId: raw.conversationId.slice(0, 128) };
+    }
+
+    case 'RENAME_CONVERSATION': {
+      if (
+        typeof raw.conversationId !== 'string' ||
+        raw.conversationId.length === 0 ||
+        typeof raw.title !== 'string' ||
+        raw.title.trim().length === 0 ||
+        raw.title.length > 120
+      ) {
+        return null;
+      }
+      return {
+        type: 'RENAME_CONVERSATION',
+        conversationId: raw.conversationId.slice(0, 128),
+        title: raw.title.trim(),
+      };
     }
 
     case 'GET_COLLECTION_DOCUMENTS': {

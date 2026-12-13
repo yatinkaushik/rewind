@@ -1,4 +1,8 @@
 import { DEFAULT_EMBEDDING_MODEL } from '@/ai/constants';
+import {
+  boundConversationHistory,
+  resolveFollowUpQuery,
+} from '@/ai/conversation-context';
 import { synthesizeExtractiveAnswer } from '@/ai/extractive-qa';
 import { generateGeminiGroundedAnswer } from '@/ai/gemini-adapter';
 import { buildOmniboxSuggestions, resolveOmniboxTargetUrl } from '@/search/omnibox';
@@ -11,7 +15,7 @@ import { syncAutoCollections } from '@/search/clustering';
 import { executeHybridSearch } from '@/search/hybrid-search';
 import { reconstructBrowsingSessions } from '@/search/sessions';
 import { VectorIndexCache } from '@/search/vector';
-import type { ChatMessageRecord, ModelStatus, RewindSettings } from '@/types/domain';
+import type { ChatMessageRecord, DocumentRecord, ModelStatus, RewindSettings } from '@/types/domain';
 import {
   isAuthorizedSenderForRequest,
   validateRuntimeRequest,
@@ -690,19 +694,14 @@ export default defineBackground(() => {
           case 'ASK_AI': {
             const settings = await repo.getSettings();
             const conversationId = req.conversationId ?? `conv_${crypto.randomUUID()}`;
-            const priorMessages = req.conversationId
+            const allPrior = req.conversationId
               ? await repo.getConversationMessages(req.conversationId)
               : [];
+            const priorMessages = boundConversationHistory(allPrior, 8);
+            const followUp = resolveFollowUpQuery(req.question, priorMessages);
 
-            // Incorporate recent user turn context for follow-up retrieval
-            const lastUserMsg = [...priorMessages].reverse().find((m) => m.role === 'user');
-            const retrievalQuery =
-              priorMessages.length > 0 && req.question.split(/\s+/).length <= 7 && lastUserMsg
-                ? `${lastUserMsg.content} ${req.question}`
-                : req.question;
-
-            const searchRes = await executeHybridSearch(db, retrievalQuery, {
-              limit: 6,
+            const searchRes = await executeHybridSearch(db, followUp.retrievalQuery, {
+              limit: 8,
               vectorCache,
               modelId: settings.embeddingModel,
               embedQuery: async (query) => {
@@ -717,6 +716,29 @@ export default defineBackground(() => {
               },
             });
 
+            // Merge directly resolved follow-up cited docs (if not deleted) before hybrid candidates
+            let candidateResults = searchRes.results;
+            if (followUp.preferredDocumentIds.length > 0) {
+              const directDocs = (await db.documents.bulkGet(followUp.preferredDocumentIds)).filter(
+                (d): d is DocumentRecord => Boolean(d),
+              );
+              const existingIds = new Set(candidateResults.map((r) => r.document.id));
+              const pinned = directDocs
+                .filter((doc) => !existingIds.has(doc.id))
+                .map((doc) => ({
+                  document: doc,
+                  score: 1,
+                  keywordScore: 0.5,
+                  semanticScore: 0.5,
+                  snippet: (doc.description || doc.text || doc.title).slice(0, 220),
+                  matchedTerms: [],
+                  matchSource: 'keyword' as const,
+                }));
+              if (pinned.length > 0) {
+                candidateResults = [...pinned, ...candidateResults];
+              }
+            }
+
             const effectiveMode = req.modeOverride ?? settings.aiMode;
             const effectiveApiKey = await resolveEffectiveGeminiKey(settings);
             const useGemini =
@@ -729,13 +751,15 @@ export default defineBackground(() => {
                   apiKey: effectiveApiKey!,
                   model: settings.geminiModel,
                   question: req.question,
-                  retrievedResults: searchRes.results,
+                  retrievedResults: candidateResults,
                   priorMessages,
                 })
               : synthesizeExtractiveAnswer({
                   question: req.question,
-                  retrievedResults: searchRes.results,
+                  retrievedResults: candidateResults,
                   priorMessages,
+                  preferredDocumentIds: followUp.preferredDocumentIds,
+                  resolvedReferenceLabel: followUp.resolvedReferenceLabel,
                 });
 
             const now = Date.now();
@@ -781,6 +805,12 @@ export default defineBackground(() => {
           case 'GET_CONVERSATION_MESSAGES': {
             const msgs = await repo.getConversationMessages(req.conversationId);
             sendResponse({ ok: true, data: msgs } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'RENAME_CONVERSATION': {
+            const updated = await repo.renameConversation(req.conversationId, req.title);
+            sendResponse({ ok: true, data: updated } satisfies RuntimeResponse);
             return;
           }
 

@@ -1,11 +1,23 @@
 # Rewind — Session Handoff & Task Tracker
 
-**Last Updated:** 2026-12-13 (Session 3 — `v0.3.0` Beta Release Candidate Ready)  
+**Last Updated:** 2026-12-13 (Session 4 — Advanced Memory Intelligence)  
 **Branch:** `main`  
-**Base Verified Release:** `0.2.0` (`e18eb1e`)  
-**Current Version:** `0.3.0`
+**Base Verified Release:** `0.3.0` (`7c035b3`)  
+**Current Milestone:** Session 4 Priority 1 (Advanced Conversational Memory verified)
 
-## Session 3 Task Tracker
+## Session 4 Task Tracker
+
+| Priority | Scope | Status | Verification |
+| :--- | :--- | :--- | :--- |
+| S4 P1 | Advanced conversational memory (follow-up/ordinal/`other` reference resolution, bounded history `8`, deduped sources, rename/delete UI, citation deletion integrity) | Completed & verified | `typecheck`, `vitest` (46/46 incl. `conversational-ai.test.ts`), `build` passed |
+| S4 P2 | Related memories & incremental local knowledge graph | Pending | — |
+| S4 P3 | Page version tracking & diff viewer (`maxVersionsPerDoc`, storage budget, backup compat) | Pending | — |
+| S4 P4 | Large-scale performance evaluation (10k / 25k / 50k synthetic docs) | Pending | — |
+| S4 P5 | Scanned PDF OCR evaluation / triage | Pending | — |
+| S4 P6 | Encryption architecture (`docs/ENCRYPTED_VAULT_DESIGN.md`) | Pending | — |
+| S4 Final | Regression suite, docs update, `v0.4.0` packaging & SHA-256 | Pending | — |
+
+## Session 3 Task Tracker (`v0.3.0`)
 
 | Phase | Scope | Status | Verification |
 | :--- | :--- | :--- | :--- |

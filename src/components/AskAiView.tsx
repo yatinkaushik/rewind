@@ -1,8 +1,10 @@
 import React, { useState } from 'react';
 import {
   AlertTriangle,
+  Check,
   Cloud,
   Cpu,
+  Edit2,
   ExternalLink,
   Loader2,
   MessageSquarePlus,
@@ -43,10 +45,13 @@ export const AskAiView: React.FC = () => {
     askError,
     askAi,
     selectConversation,
+    renameConversation,
     deleteConversation,
   } = useRewindStore();
 
   const [question, setQuestion] = useState('');
+  const [isRenaming, setIsRenaming] = useState(false);
+  const [renameTitle, setRenameTitle] = useState('');
 
   const isCloudReady = Boolean(
     settings?.aiMode === 'cloud_gemini' &&
@@ -116,6 +121,44 @@ export const AskAiView: React.FC = () => {
           >
             <MessageSquarePlus className="w-3.5 h-3.5" />
           </button>
+          {activeConversationId && !isRenaming && (
+            <button
+              type="button"
+              onClick={() => {
+                const active = conversations.find((c) => c.id === activeConversationId);
+                setRenameTitle(active?.title ?? '');
+                setIsRenaming(true);
+              }}
+              title="Rename conversation"
+              aria-label="Rename conversation"
+              className="p-1.5 rounded border border-[var(--rw-border)] text-[var(--rw-text-muted)] hover:text-[var(--rw-text)] cursor-pointer"
+            >
+              <Edit2 className="w-3.5 h-3.5" />
+            </button>
+          )}
+          {activeConversationId && isRenaming && (
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (renameTitle.trim()) {
+                  await renameConversation(activeConversationId, renameTitle.trim());
+                }
+                setIsRenaming(false);
+              }}
+              className="flex items-center gap-1"
+            >
+              <input
+                type="text"
+                value={renameTitle}
+                onChange={(e) => setRenameTitle(e.target.value)}
+                aria-label="Conversation title"
+                className="w-28 px-1.5 py-0.5 text-xs rounded border border-[var(--rw-border)] bg-[var(--rw-bg)]"
+              />
+              <button type="submit" aria-label="Save conversation name" className="p-1 cursor-pointer">
+                <Check className="w-3.5 h-3.5 text-emerald-600" />
+              </button>
+            </form>
+          )}
           {activeConversationId && (
             <button
               type="button"
@@ -187,7 +230,9 @@ export const AskAiView: React.FC = () => {
                   <button
                     key={`${msg.id}-${cit.documentId}-${i}`}
                     type="button"
-                    onClick={() => openUrl(cit.url)}
+                    onClick={() =>
+                      openUrl(cit.pageNumber ? `${cit.url.split('#')[0]}#page=${cit.pageNumber}` : cit.url)
+                    }
                     className="w-full text-left flex items-center justify-between gap-2 px-2 py-1.5 rounded bg-[var(--rw-surface-muted)] hover:opacity-85 transition-opacity cursor-pointer"
                   >
                     <div className="min-w-0">
@@ -196,9 +241,12 @@ export const AskAiView: React.FC = () => {
                       </p>
                       <p className="text-[10px] text-[var(--rw-text-muted)] truncate">
                         {cit.domain}
+                        {cit.pageNumber ? ` · p. ${cit.pageNumber}` : ''}
                       </p>
                     </div>
-                    <ExternalLink className="w-3 h-3 shrink-0 text-[var(--rw-text-muted)]" />
+                    {isSafeHttpUrl(cit.url) && (
+                      <ExternalLink className="w-3 h-3 shrink-0 text-[var(--rw-text-muted)]" />
+                    )}
                   </button>
                 ))}
               </div>

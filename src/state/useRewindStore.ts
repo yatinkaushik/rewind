@@ -89,6 +89,7 @@ interface RewindState {
   switchEmbeddingModel: (modelId: string) => Promise<{ requeuedDocuments: number }>;
   askAi: (question: string, modeOverride?: AiProviderMode) => Promise<void>;
   selectConversation: (conversationId: string | null) => Promise<void>;
+  renameConversation: (conversationId: string, title: string) => Promise<void>;
   deleteConversation: (conversationId: string) => Promise<void>;
   loadCollections: () => Promise<void>;
   selectCollection: (collectionId: string | null) => Promise<void>;
@@ -420,6 +421,14 @@ export const useRewindStore = create<RewindState>((set, get) => ({
       activeConversationId: s.activeConversationId === conversationId ? null : s.activeConversationId,
       messages: s.activeConversationId === conversationId ? [] : s.messages,
     }));
+  },
+
+  renameConversation: async (conversationId, title) => {
+    await sendRuntimeMessage({ type: 'RENAME_CONVERSATION', conversationId, title });
+    const conversations = await sendRuntimeMessage<ConversationRecord[]>({
+      type: 'LIST_CONVERSATIONS',
+    });
+    set({ conversations });
   },
 
   loadCollections: async () => {
