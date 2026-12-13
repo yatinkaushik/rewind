@@ -296,10 +296,12 @@ describe('Database, Queue, and Hybrid Retrieval Integration', () => {
 
     await queue.processAvailableJobs(10);
 
-    // Deleted document must NOT reappear, and conversation citation must be scrubbed
+    // Deleted document must NOT reappear, and conversation citation + quoted title/excerpt must be scrubbed
     expect(await db.documents.get(up.documentId)).toBeUndefined();
     expect(await db.embeddings.where('documentId').equals(up.documentId).count()).toBe(0);
     const msgs = await repo.getConversationMessages('conv_1');
     expect(msgs[1]?.citations).toHaveLength(0);
+    expect(msgs[1]?.content).not.toContain('Ephemeral Research Note');
+    expect(msgs[1]?.content).toContain('redacted');
   });
 });

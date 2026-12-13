@@ -87,6 +87,13 @@ export default defineContentScript({
     window.addEventListener('popstate', () => scheduleCapture(true, 1500));
     window.addEventListener('hashchange', () => scheduleCapture(true, 1500));
 
+    window.addEventListener('pagehide', () => {
+      if (pendingTimer) {
+        clearTimeout(pendingTimer);
+        pendingTimer = null;
+      }
+    });
+
     chrome.runtime.onMessage.addListener((msg) => {
       if (msg && typeof msg === 'object' && msg.type === 'TAB_SPA_NAVIGATED') {
         scheduleCapture(true, 1600);

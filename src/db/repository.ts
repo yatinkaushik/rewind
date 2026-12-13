@@ -411,11 +411,32 @@ export class RewindRepository {
         await this.db.keywordIndex.where('documentId').equals(documentId).delete();
         await this.db.indexingJobs.where('documentId').equals(documentId).delete();
 
-        // Scrub deleted memory citations from stored conversation messages
+        // Scrub deleted memory citations AND stored answer excerpts from conversation messages
         await this.db.messages
           .filter((m) => m.citations.some((c) => c.documentId === documentId))
           .modify((msg) => {
+            const removed = msg.citations.filter((c) => c.documentId === documentId);
             msg.citations = msg.citations.filter((c) => c.documentId !== documentId);
+            if (msg.role === 'assistant' && removed.length > 0) {
+              if (msg.citations.length === 0) {
+                msg.content =
+                  '[Response redacted: referenced browsing memory was deleted by the user.]';
+              } else {
+                // Remove lines citing the deleted title/domain/snippet so deleted info does not persist
+                const lines = msg.content.split('\n');
+                const filteredLines = lines.filter(
+                  (line) =>
+                    !removed.some(
+                      (c) =>
+                        (c.title && line.includes(c.title)) ||
+                        (c.snippet && c.snippet.length >= 16 && line.includes(c.snippet.slice(0, 32))),
+                    ),
+                );
+                msg.content =
+                  filteredLines.join('\n').trim() ||
+                  '[Response partially redacted after memory deletion.]';
+              }
+            }
           });
         return true;
       },

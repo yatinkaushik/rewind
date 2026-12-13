@@ -181,12 +181,18 @@ describe('Security Hardening Suite', () => {
     const html = `
       <!doctype html>
       <html>
-        <head><title>Collaborative Notes</title></head>
+        <head>
+          <title>Collaborative Notes</title>
+          <style>.css-hidden { display: none; } .vis-hidden { visibility: hidden; }</style>
+        </head>
         <body>
           <main>
             <h1>Public Documentation</h1>
             <p>PostgreSQL B-Tree indexes support fast equality and range lookups.</p>
             <div contenteditable="true">User private draft typed into rich editor MUST NOT BE CAPTURED</div>
+            <div role="textbox">Custom ARIA editor private note MUST NOT BE CAPTURED</div>
+            <div class="css-hidden">Computed CSS display-none secret MUST NOT BE CAPTURED</div>
+            <div class="vis-hidden">Computed CSS visibility-hidden secret MUST NOT BE CAPTURED</div>
             <div style="display: none">Hidden display-none secret MUST NOT BE CAPTURED</div>
             <div hidden>Hidden attribute secret MUST NOT BE CAPTURED</div>
             <span class="sr-only">Screen-reader-only hidden token</span>
@@ -194,8 +200,9 @@ describe('Security Hardening Suite', () => {
         </body>
       </html>
     `;
-    const doc = new DOMParser().parseFromString(html, 'text/html');
-    const payload = extractPageContent(doc, 'https://docs.example.com/pg');
+    // Attach into live jsdom document so getComputedStyle evaluates stylesheet rules
+    document.documentElement.innerHTML = html;
+    const payload = extractPageContent(document, 'https://docs.example.com/pg');
     expect(payload.text).toContain('PostgreSQL B-Tree indexes');
     expect(payload.text).not.toContain('MUST NOT BE CAPTURED');
     expect(payload.text).not.toContain('Screen-reader-only hidden token');

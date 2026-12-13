@@ -355,7 +355,11 @@ export default defineBackground(() => {
             const updated = await repo.updateSettings({
               perSiteDisabledDomains: Array.from(set),
             });
-            sendResponse({ ok: true, data: updated } satisfies RuntimeResponse);
+            const effectiveKey = await resolveEffectiveGeminiKey(updated);
+            sendResponse({
+              ok: true,
+              data: sanitizeSettingsForUi(updated, Boolean(effectiveKey)),
+            } satisfies RuntimeResponse);
             return;
           }
 

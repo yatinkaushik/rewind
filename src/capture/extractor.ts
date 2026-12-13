@@ -27,6 +27,7 @@ const NOISE_SELECTORS = [
   '[contenteditable]',
   '[contenteditable="true"]',
   '[contenteditable="plaintext-only"]',
+  '[role="textbox"]',
   '[role="navigation"]',
   '[role="banner"]',
   '[role="complementary"]',
@@ -187,6 +188,53 @@ function normalizeExtractedText(raw: string): string {
   return deduped.join('\n').trim();
 }
 
+function collectCssHiddenElementPaths(doc: Document): Set<Element> {
+  const hiddenSet = new Set<Element>();
+  const view = doc.defaultView;
+  if (!view?.getComputedStyle) return hiddenSet;
+
+  // Check common container/text nodes on live document without mutating live DOM
+  const candidates = doc.querySelectorAll('div, section, article, aside, p, span, ul, ol, main');
+  const limit = Math.min(candidates.length, 600);
+  for (let i = 0; i < limit; i++) {
+    const el = candidates[i]!;
+    if (el === doc.body || el === doc.documentElement) continue;
+    try {
+      const style = view.getComputedStyle(el);
+      if (
+        style.display === 'none' ||
+        style.visibility === 'hidden' ||
+        style.opacity === '0'
+      ) {
+        hiddenSet.add(el);
+      }
+    } catch {
+      // Ignore detached/cross-origin style access errors
+    }
+  }
+  return hiddenSet;
+}
+
+function cloneWithoutHiddenAndInputs(doc: Document): Document {
+  const hiddenOriginals = collectCssHiddenElementPaths(doc);
+  if (hiddenOriginals.size > 0) {
+    // Pair nodes by pre-order index so we never mutate the live document
+    const origAll = doc.querySelectorAll('*');
+    const clone = doc.cloneNode(true) as Document;
+    const cloneAll = clone.querySelectorAll('*');
+    for (let i = 0; i < origAll.length && i < cloneAll.length; i++) {
+      if (hiddenOriginals.has(origAll[i]!)) {
+        cloneAll[i]?.setAttribute('data-rewind-hidden', '1');
+      }
+    }
+    for (const el of clone.querySelectorAll('[data-rewind-hidden="1"]')) {
+      el.remove();
+    }
+    return clone;
+  }
+  return doc.cloneNode(true) as Document;
+}
+
 /**
  * Extracts meaningful page content from a DOM Document using Mozilla Readability
  * when appropriate and a structured fallback for product/job/documentation/SPA pages.
@@ -232,10 +280,10 @@ export function extractPageContent(
   let extractedText = '';
 
   try {
-    const readabilityClone = doc.cloneNode(true) as Document;
+    const readabilityClone = cloneWithoutHiddenAndInputs(doc);
     // Remove forms, editable user areas, and hidden DOM elements before Readability
     for (const el of readabilityClone.querySelectorAll(
-      'form, input, textarea, select, [contenteditable], [hidden], [aria-hidden="true"], [style*="display:none"], [style*="display: none"], [style*="visibility:hidden"], [style*="visibility: hidden"], .sr-only, .visually-hidden',
+      'form, input, textarea, select, [contenteditable], [role="textbox"], [hidden], [aria-hidden="true"], [style*="display:none"], [style*="display: none"], [style*="visibility:hidden"], [style*="visibility: hidden"], .sr-only, .visually-hidden',
     )) {
       el.remove();
     }
@@ -249,7 +297,7 @@ export function extractPageContent(
   }
 
   if (extractedText.trim().length < 200) {
-    const fallbackClone = doc.cloneNode(true) as Document;
+    const fallbackClone = cloneWithoutHiddenAndInputs(doc);
     const fallbackText = extractFallbackStructuredText(fallbackClone);
     if (fallbackText.length > extractedText.trim().length) {
       extractedText = fallbackText;
