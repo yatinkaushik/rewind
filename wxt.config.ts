@@ -50,6 +50,9 @@ export default defineConfig({
     side_panel: {
       default_path: 'sidepanel.html',
     },
+    omnibox: {
+      keyword: 'rw',
+    },
     commands: {
       _execute_action: {
         suggested_key: {

@@ -1,6 +1,7 @@
 import { DEFAULT_EMBEDDING_MODEL } from '@/ai/constants';
 import { synthesizeExtractiveAnswer } from '@/ai/extractive-qa';
 import { generateGeminiGroundedAnswer } from '@/ai/gemini-adapter';
+import { buildOmniboxSuggestions, resolveOmniboxTargetUrl } from '@/search/omnibox';
 import { DurableIndexingQueue } from '@/db/queue';
 import { RewindRepository } from '@/db/repository';
 import { getDb } from '@/db/schema';
@@ -185,6 +186,49 @@ export default defineBackground(() => {
       });
     }
   });
+
+  // Address bar omnibox integration (`rw <query>`) with debounce, stale cancellation & safe URLs
+  if (chrome.omnibox) {
+    chrome.omnibox.setDefaultSuggestion({
+      description: 'Search Rewind local memory for <match>%s</match>',
+    });
+
+    let omniboxSeq = 0;
+    let omniboxTimer: ReturnType<typeof setTimeout> | null = null;
+
+    chrome.omnibox.onInputChanged.addListener((text, suggest) => {
+      const seq = ++omniboxSeq;
+      if (omniboxTimer) clearTimeout(omniboxTimer);
+      omniboxTimer = setTimeout(() => {
+        void (async () => {
+          try {
+            await repo.init();
+            const suggestions = await buildOmniboxSuggestions(db, text, 6);
+            if (seq !== omniboxSeq) return;
+            suggest(suggestions);
+          } catch {
+            if (seq === omniboxSeq) suggest([]);
+          }
+        })();
+      }, 110);
+    });
+
+    chrome.omnibox.onInputEntered.addListener((text, disposition) => {
+      void (async () => {
+        await repo.init();
+        const url = await resolveOmniboxTargetUrl(
+          db,
+          text,
+          chrome.runtime.getURL('sidepanel.html'),
+        );
+        if (disposition === 'currentTab') {
+          await chrome.tabs.update({ url });
+        } else {
+          await chrome.tabs.create({ url, active: disposition === 'newForegroundTab' });
+        }
+      })();
+    });
+  }
 
   chrome.runtime.onMessage.addListener((raw, sender, sendResponse) => {
     // Ignore offscreen-targeted messages handled by offscreen/main.ts

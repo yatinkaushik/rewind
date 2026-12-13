@@ -156,6 +156,14 @@ export const useRewindStore = create<RewindState>((set, get) => ({
         conversations,
       });
       await get().refreshActiveTabDomain();
+      if (typeof window !== 'undefined' && window.location.search) {
+        const params = new URLSearchParams(window.location.search);
+        const initialQ = params.get('q')?.trim();
+        if (initialQ) {
+          set({ activeTab: 'search', searchQuery: initialQ });
+          void get().runSearch(initialQ);
+        }
+      }
     } catch {
       set({ initialized: true });
     }
