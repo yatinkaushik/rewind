@@ -16,6 +16,7 @@ import type {
   StorageStats,
   VisitRecord,
 } from '@/types/domain';
+import type { BrowsingSession } from '@/search/sessions';
 import type {
   AskAiResponsePayload,
   IndexPdfPayload,
@@ -64,6 +65,10 @@ interface RewindState {
   collectionDocs: DocumentRecord[];
   isLoadingCollections: boolean;
 
+  // Sessions state
+  sessions: BrowsingSession[];
+  isLoadingSessions: boolean;
+
   // Actions
   setActiveTab: (tab: SidePanelTab) => void;
   bootstrap: () => Promise<void>;
@@ -94,6 +99,7 @@ interface RewindState {
   removeFromCollection: (collectionId: string, documentId: string) => Promise<void>;
   mergeCollections: (sourceId: string, targetId: string) => Promise<void>;
   syncAutoCollections: () => Promise<number>;
+  loadSessions: (query?: string) => Promise<void>;
   importHistory: (daysBack?: number) => Promise<{ imported: number; skippedExisting: number }>;
   indexPdfPayload: (payload: IndexPdfPayload) => Promise<{ documentId: string; chunkCount: number }>;
   exportData: (opts?: { includeEmbeddings?: boolean; includeConversations?: boolean }) => Promise<Record<string, unknown>>;
@@ -134,6 +140,9 @@ export const useRewindStore = create<RewindState>((set, get) => ({
   activeCollectionId: null,
   collectionDocs: [],
   isLoadingCollections: false,
+
+  sessions: [],
+  isLoadingSessions: false,
 
   setActiveTab: (tab) => set({ activeTab: tab }),
 
@@ -493,6 +502,20 @@ export const useRewindStore = create<RewindState>((set, get) => ({
     });
     set({ collections: res.collections });
     return res.assigned;
+  },
+
+  loadSessions: async (query) => {
+    set({ isLoadingSessions: true });
+    try {
+      const sessions = await sendRuntimeMessage<BrowsingSession[]>({
+        type: 'GET_SESSIONS',
+        query,
+        limit: 40,
+      });
+      set({ sessions, isLoadingSessions: false });
+    } catch {
+      set({ isLoadingSessions: false });
+    }
   },
 
   importHistory: async (daysBack = 30) => {

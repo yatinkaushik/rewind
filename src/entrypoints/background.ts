@@ -9,6 +9,7 @@ import { evaluatePagePrivacy } from '@/privacy/sensitive-rules';
 import { sanitizeAndNormalizeUrl } from '@/privacy/url-sanitizer';
 import { syncAutoCollections } from '@/search/clustering';
 import { executeHybridSearch } from '@/search/hybrid-search';
+import { reconstructBrowsingSessions } from '@/search/sessions';
 import { VectorIndexCache } from '@/search/vector';
 import type { ChatMessageRecord, ModelStatus, RewindSettings } from '@/types/domain';
 import {
@@ -842,6 +843,15 @@ export default defineBackground(() => {
             const assigned = await syncAutoCollections(db);
             const list = await repo.listCollections();
             sendResponse({ ok: true, data: { assigned, collections: list } } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'GET_SESSIONS': {
+            const sessions = await reconstructBrowsingSessions(db, {
+              query: req.query,
+              limit: req.limit,
+            });
+            sendResponse({ ok: true, data: sessions } satisfies RuntimeResponse);
             return;
           }
         }

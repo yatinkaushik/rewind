@@ -68,6 +68,7 @@ export type RuntimeRequest =
   | { type: 'REMOVE_FROM_COLLECTION'; collectionId: string; documentId: string }
   | { type: 'MERGE_COLLECTIONS'; sourceId: string; targetId: string }
   | { type: 'SYNC_AUTO_COLLECTIONS' }
+  | { type: 'GET_SESSIONS'; query?: string; limit?: number }
   | { type: 'TRIGGER_QUEUE_PROCESSING' }
   | { type: 'OFFSCREEN_INIT_EMBEDDER'; modelId: string }
   | { type: 'OFFSCREEN_EMBED_TEXTS'; texts: string[]; modelId: string; role?: 'query' | 'passage' }
@@ -130,6 +131,7 @@ const VALID_TYPES = new Set<string>([
   'REMOVE_FROM_COLLECTION',
   'MERGE_COLLECTIONS',
   'SYNC_AUTO_COLLECTIONS',
+  'GET_SESSIONS',
   'TRIGGER_QUEUE_PROCESSING',
   'OFFSCREEN_INIT_EMBEDDER',
   'OFFSCREEN_EMBED_TEXTS',
@@ -474,6 +476,15 @@ export function validateRuntimeRequest(raw: unknown): RuntimeRequest | null {
         sourceId: raw.sourceId.slice(0, 128),
         targetId: raw.targetId.slice(0, 128),
       };
+    }
+
+    case 'GET_SESSIONS': {
+      const q = typeof raw.query === 'string' ? raw.query.slice(0, MAX_QUERY_CHARS) : undefined;
+      const limit =
+        typeof raw.limit === 'number' && Number.isFinite(raw.limit)
+          ? Math.max(1, Math.min(100, Math.floor(raw.limit)))
+          : 30;
+      return { type: 'GET_SESSIONS', query: q, limit };
     }
 
     case 'OFFSCREEN_INIT_EMBEDDER':
