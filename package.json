@@ -1,0 +1,46 @@
+{
+  "name": "rewind-extension",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Rewind — Privacy-first, local-first AI browser memory extension",
+  "type": "module",
+  "scripts": {
+    "dev": "node scripts/sync-onnx-assets.mjs && wxt",
+    "build": "node scripts/sync-onnx-assets.mjs && wxt build",
+    "zip": "node scripts/sync-onnx-assets.mjs && wxt zip",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:unit": "vitest run tests/unit",
+    "test:integration": "vitest run tests/integration",
+    "test:security": "vitest run tests/security",
+    "test:e2e": "playwright test",
+    "bench": "tsx benchmarks/run-benchmarks.ts && tsx benchmarks/relevance-eval.ts",
+    "postinstall": "node scripts/sync-onnx-assets.mjs && wxt prepare"
+  },
+  "dependencies": {
+    "@huggingface/transformers": "^4.3.2",
+    "@mozilla/readability": "^0.6.0",
+    "dexie": "^4.4.7",
+    "lucide-react": "^1.91.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "zustand": "^5.0.0"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.66.0",
+    "@tailwindcss/vite": "^4.1.0",
+    "@types/chrome": "^0.1.0",
+    "@types/node": "^24.0.0",
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@wxt-dev/module-react": "^1.1.0",
+    "fake-indexeddb": "^6.0.0",
+    "jsdom": "^26.0.0",
+    "playwright": "^1.66.0",
+    "tailwindcss": "^4.1.0",
+    "tsx": "^4.23.15",
+    "typescript": "^5.8.0",
+    "vitest": "^3.2.0",
+    "wxt": "^0.21.5"
+  }
+}

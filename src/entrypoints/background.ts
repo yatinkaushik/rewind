@@ -1,0 +1,534 @@
+import { DEFAULT_EMBEDDING_MODEL } from '@/ai/constants';
+import { synthesizeExtractiveAnswer } from '@/ai/extractive-qa';
+import { generateGeminiGroundedAnswer } from '@/ai/gemini-adapter';
+import { DurableIndexingQueue } from '@/db/queue';
+import { RewindRepository } from '@/db/repository';
+import { getDb } from '@/db/schema';
+import { evaluatePagePrivacy } from '@/privacy/sensitive-rules';
+import { sanitizeAndNormalizeUrl } from '@/privacy/url-sanitizer';
+import { executeHybridSearch } from '@/search/hybrid-search';
+import { VectorIndexCache } from '@/search/vector';
+import type { ChatMessageRecord, ModelStatus } from '@/types/domain';
+import { validateRuntimeRequest, type RuntimeResponse } from '@/types/messages';
+
+export default defineBackground(() => {
+  const db = getDb();
+  const repo = new RewindRepository(db);
+  const vectorCache = new VectorIndexCache();
+
+  let modelStatus: ModelStatus = {
+    state: 'idle',
+    modelId: DEFAULT_EMBEDDING_MODEL,
+    backend: 'none',
+    progress: 0,
+    message: 'Local embedding model will initialize when first needed.',
+  };
+
+  let offscreenCreating: Promise<void> | null = null;
+
+  async function ensureOffscreenDocument(): Promise<boolean> {
+    if (!chrome.offscreen) return false;
+    try {
+      const contexts = await chrome.runtime.getContexts({
+        contextTypes: [chrome.runtime.ContextType.OFFSCREEN_DOCUMENT],
+      });
+      if (contexts.length > 0) return true;
+
+      if (!offscreenCreating) {
+        offscreenCreating = chrome.offscreen
+          .createDocument({
+            url: 'offscreen.html',
+            reasons: [chrome.offscreen.Reason.WORKERS],
+            justification: 'Run local Transformers.js ONNX embeddings outside the service worker.',
+          })
+          .finally(() => {
+            offscreenCreating = null;
+          });
+      }
+      await offscreenCreating;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  async function embedTextsViaOffscreen(
+    texts: string[],
+    modelId = DEFAULT_EMBEDDING_MODEL,
+  ): Promise<{ model: string; vectors: Float32Array[] }> {
+    const ok = await ensureOffscreenDocument();
+    if (!ok) {
+      throw new Error('Offscreen inference context is unavailable in this browser.');
+    }
+
+    const res = (await chrome.runtime.sendMessage({
+      type: 'OFFSCREEN_EMBED_TEXTS',
+      texts,
+      modelId,
+    })) as RuntimeResponse<{ model: string; vectors: number[][] }> | undefined;
+
+    if (!res?.ok || !res.data) {
+      throw new Error(res?.error ?? 'Failed to generate embeddings in offscreen document.');
+    }
+
+    return {
+      model: res.data.model,
+      vectors: res.data.vectors.map((arr) => new Float32Array(arr)),
+    };
+  }
+
+  const queue = new DurableIndexingQueue(
+    db,
+    repo,
+    async (_documentId, chunks) => {
+      const settings = await repo.getSettings();
+      const texts = chunks.map((c) => c.text);
+      const result = await embedTextsViaOffscreen(texts, settings.embeddingModel);
+      vectorCache.invalidate();
+      return result;
+    },
+    { concurrency: 1, staleLockMs: 45_000, baseBackoffMs: 2_500 },
+  );
+
+  async function initExtension(): Promise<void> {
+    await repo.init();
+    if (chrome.sidePanel?.setPanelBehavior) {
+      chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {
+        // Fallback handled gracefully on unsupported builds
+      });
+    }
+    if (chrome.alarms) {
+      chrome.alarms.create('rewind-queue-tick', { periodInMinutes: 1 });
+      chrome.alarms.create('rewind-retention-tick', { periodInMinutes: 360 });
+    }
+    await queue.processAvailableJobs(10);
+  }
+
+  chrome.runtime.onInstalled.addListener((details) => {
+    void (async () => {
+      await initExtension();
+      if (details.reason === 'install') {
+        const settings = await repo.getSettings();
+        if (!settings.onboardingCompleted) {
+          await chrome.tabs.create({ url: chrome.runtime.getURL('onboarding.html') });
+        }
+      }
+    })();
+  });
+
+  chrome.runtime.onStartup.addListener(() => {
+    void initExtension();
+  });
+
+  if (chrome.alarms) {
+    chrome.alarms.onAlarm.addListener((alarm) => {
+      if (alarm.name === 'rewind-queue-tick') {
+        void queue.processAvailableJobs(15);
+      } else if (alarm.name === 'rewind-retention-tick') {
+        void repo.enforceRetentionAndBudget().then(({ deletedCount }) => {
+          if (deletedCount > 0) vectorCache.invalidate();
+        });
+      }
+    });
+  }
+
+  // Detect SPA route updates cleanly via tabs.onUpdated without page script injection
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    if (tab.incognito) return;
+    if (changeInfo.url && /^https?:\/\//i.test(changeInfo.url)) {
+      chrome.tabs.sendMessage(tabId, { type: 'TAB_SPA_NAVIGATED', url: changeInfo.url }).catch(() => {
+        // Content script may not be attached yet; ignore
+      });
+    }
+  });
+
+  chrome.runtime.onMessage.addListener((raw, sender, sendResponse) => {
+    // Ignore offscreen-targeted messages handled by offscreen/main.ts
+    if (
+      raw &&
+      typeof raw === 'object' &&
+      (raw.type === 'OFFSCREEN_INIT_EMBEDDER' || raw.type === 'OFFSCREEN_EMBED_TEXTS')
+    ) {
+      return false;
+    }
+
+    const req = validateRuntimeRequest(raw);
+    if (!req) {
+      sendResponse({ ok: false, error: 'Rejected malformed or oversized runtime message.' } satisfies RuntimeResponse);
+      return false;
+    }
+
+    (async () => {
+      try {
+        await repo.init();
+
+        switch (req.type) {
+          case 'PING': {
+            sendResponse({ ok: true, data: { pong: true } } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'OFFSCREEN_MODEL_STATUS': {
+            modelStatus = req.status;
+            sendResponse({ ok: true } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'GET_MODEL_STATUS': {
+            sendResponse({ ok: true, data: modelStatus } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'WARMUP_EMBEDDINGS': {
+            const settings = await repo.getSettings();
+            const hasOffscreen = await ensureOffscreenDocument();
+            if (!hasOffscreen) {
+              modelStatus = {
+                state: 'fallback_keyword',
+                modelId: settings.embeddingModel,
+                backend: 'none',
+                progress: 0,
+                message: 'Offscreen context unavailable; keyword search active.',
+              };
+              sendResponse({ ok: true, data: modelStatus } satisfies RuntimeResponse);
+              return;
+            }
+            const res = (await chrome.runtime.sendMessage({
+              type: 'OFFSCREEN_INIT_EMBEDDER',
+              modelId: settings.embeddingModel,
+            })) as RuntimeResponse<ModelStatus> | undefined;
+            if (res?.ok && res.data) {
+              modelStatus = res.data;
+            }
+            void queue.processAvailableJobs(15);
+            sendResponse({ ok: true, data: modelStatus } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'GET_SETTINGS': {
+            const settings = await repo.getSettings();
+            sendResponse({ ok: true, data: settings } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'UPDATE_SETTINGS': {
+            const updated = await repo.updateSettings(req.patch);
+            sendResponse({ ok: true, data: updated } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'TOGGLE_SITE_RECORDING': {
+            const settings = await repo.getSettings();
+            const normalized = req.domain.trim().toLowerCase().replace(/^www\./, '');
+            const set = new Set(settings.perSiteDisabledDomains);
+            if (req.enabled) set.delete(normalized);
+            else set.add(normalized);
+            const updated = await repo.updateSettings({
+              perSiteDisabledDomains: Array.from(set),
+            });
+            sendResponse({ ok: true, data: updated } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'GET_BLOCKED_DOMAINS': {
+            const domains = await repo.getBlockedDomains();
+            sendResponse({ ok: true, data: domains } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'ADD_BLOCKED_DOMAIN': {
+            const added = await repo.addBlockedDomain(req.domain, 'user');
+            sendResponse({ ok: true, data: added } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'REMOVE_BLOCKED_DOMAIN': {
+            await repo.removeBlockedDomain(req.domain);
+            sendResponse({ ok: true, data: true } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'CAPTURE_PAGE': {
+            // Never capture incognito tabs
+            if (sender.tab?.incognito) {
+              sendResponse({ ok: true, data: { skipped: true, reason: 'incognito' } } satisfies RuntimeResponse);
+              return;
+            }
+
+            const settings = await repo.getSettings();
+            if (
+              !settings.onboardingCompleted ||
+              !settings.recordingConsentGranted ||
+              !settings.recordingEnabled
+            ) {
+              sendResponse({ ok: true, data: { skipped: true, reason: 'recording_disabled' } } satisfies RuntimeResponse);
+              return;
+            }
+
+            const blockedRows = await repo.getBlockedDomains();
+            const privacy = evaluatePagePrivacy({
+              url: req.payload.url,
+              title: req.payload.title,
+              hasPasswordField: req.payload.hasPasswordField,
+              isLikelyAuthOrCheckout: req.payload.isLikelyAuthOrCheckout,
+              sensitiveExclusionsEnabled: settings.sensitiveExclusionsEnabled,
+              userBlockedDomains: blockedRows.map((b) => b.domain),
+              perSiteDisabledDomains: settings.perSiteDisabledDomains,
+            });
+
+            if (!privacy.allowed) {
+              sendResponse({ ok: true, data: { skipped: true, reason: privacy.reason } } satisfies RuntimeResponse);
+              return;
+            }
+
+            const upsertResult = await repo.upsertCapturedPage({
+              normalizedUrl: privacy.normalizedUrl,
+              canonicalUrl: req.payload.canonicalUrl,
+              domain: privacy.normalizedDomain,
+              title: req.payload.title,
+              description: req.payload.description,
+              text: req.payload.text,
+              language: req.payload.language,
+              categoryHint: req.payload.categoryHint,
+              originalCharCount: req.payload.originalCharCount,
+              isTruncated: req.payload.isTruncated,
+              referrerDomain: req.payload.referrerDomain,
+            });
+
+            vectorCache.invalidate();
+            // Trigger background embedding asynchronously without blocking content script response
+            void queue.processAvailableJobs(5);
+            sendResponse({ ok: true, data: { skipped: false, ...upsertResult } } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'SEARCH_MEMORIES': {
+            const settings = await repo.getSettings();
+            const response = await executeHybridSearch(db, req.query, {
+              explicitFilters: req.filters,
+              limit: req.limit ?? 20,
+              vectorCache,
+              embedQuery: async (query) => {
+                // Only attempt semantic query embedding if embeddings exist or model is ready
+                const embeddingCount = await db.embeddings.count();
+                if (embeddingCount === 0 && modelStatus.state !== 'ready') return null;
+                try {
+                  const res = await embedTextsViaOffscreen([query], settings.embeddingModel);
+                  return res.vectors[0] ?? null;
+                } catch {
+                  return null;
+                }
+              },
+            });
+            sendResponse({ ok: true, data: response } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'GET_TIMELINE': {
+            const timeline = await repo.getTimeline({
+              limit: req.limit,
+              offset: req.offset,
+              domain: req.domain,
+              category: req.category,
+            });
+            sendResponse({ ok: true, data: timeline } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'DELETE_DOCUMENT': {
+            const deleted = await repo.deleteDocumentCascade(req.documentId);
+            if (deleted) vectorCache.invalidate();
+            sendResponse({ ok: true, data: { deleted } } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'CLEAR_ALL_DATA': {
+            await repo.clearAllData(req.resetSettings);
+            vectorCache.invalidate();
+            sendResponse({ ok: true, data: true } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'EXPORT_DATA': {
+            const exported = await repo.exportDataSafe();
+            sendResponse({ ok: true, data: exported } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'GET_STORAGE_STATS': {
+            const stats = await repo.getStorageStats();
+            sendResponse({ ok: true, data: stats } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'TRIGGER_QUEUE_PROCESSING': {
+            const result = await queue.processAvailableJobs(20);
+            sendResponse({ ok: true, data: result } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'IMPORT_BROWSER_HISTORY': {
+            if (!chrome.history) {
+              sendResponse({
+                ok: false,
+                error: 'Browser history permission is not granted yet.',
+              } satisfies RuntimeResponse);
+              return;
+            }
+
+            const settings = await repo.getSettings();
+            const blockedRows = await repo.getBlockedDomains();
+            const daysBack = req.daysBack ?? 30;
+            const startTime = Date.now() - daysBack * 24 * 60 * 60 * 1000;
+
+            const historyItems = await chrome.history.search({
+              text: '',
+              startTime,
+              maxResults: 1500,
+            });
+
+            const eligible: Array<{
+              normalizedUrl: string;
+              domain: string;
+              title: string;
+              visitedAt: number;
+              visitCount?: number;
+            }> = [];
+
+            for (const item of historyItems) {
+              if (!item.url) continue;
+              const urlInfo = sanitizeAndNormalizeUrl(item.url);
+              if (!urlInfo.isSupported) continue;
+              const privacy = evaluatePagePrivacy({
+                url: item.url,
+                title: item.title,
+                sensitiveExclusionsEnabled: settings.sensitiveExclusionsEnabled,
+                userBlockedDomains: blockedRows.map((b) => b.domain),
+                perSiteDisabledDomains: settings.perSiteDisabledDomains,
+              });
+              if (!privacy.allowed) continue;
+
+              eligible.push({
+                normalizedUrl: privacy.normalizedUrl,
+                domain: privacy.normalizedDomain,
+                title: item.title ?? privacy.normalizedDomain,
+                visitedAt: item.lastVisitTime ?? Date.now(),
+                visitCount: item.visitCount ?? 1,
+              });
+            }
+
+            const importResult = await repo.importHistoryMetadata(eligible);
+            sendResponse({ ok: true, data: importResult } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'ASK_AI': {
+            const settings = await repo.getSettings();
+            const conversationId = req.conversationId ?? `conv_${crypto.randomUUID()}`;
+            const priorMessages = req.conversationId
+              ? await repo.getConversationMessages(req.conversationId)
+              : [];
+
+            // Incorporate recent user turn context for follow-up retrieval
+            const lastUserMsg = [...priorMessages].reverse().find((m) => m.role === 'user');
+            const retrievalQuery =
+              priorMessages.length > 0 && req.question.split(/\s+/).length <= 7 && lastUserMsg
+                ? `${lastUserMsg.content} ${req.question}`
+                : req.question;
+
+            const searchRes = await executeHybridSearch(db, retrievalQuery, {
+              limit: 6,
+              vectorCache,
+              embedQuery: async (query) => {
+                const embeddingCount = await db.embeddings.count();
+                if (embeddingCount === 0 && modelStatus.state !== 'ready') return null;
+                try {
+                  const res = await embedTextsViaOffscreen([query], settings.embeddingModel);
+                  return res.vectors[0] ?? null;
+                } catch {
+                  return null;
+                }
+              },
+            });
+
+            const effectiveMode = req.modeOverride ?? settings.aiMode;
+            const useGemini =
+              effectiveMode === 'cloud_gemini' &&
+              settings.cloudOptInConfirmed &&
+              Boolean(settings.geminiApiKey?.trim());
+
+            const generated = useGemini
+              ? await generateGeminiGroundedAnswer({
+                  apiKey: settings.geminiApiKey!,
+                  model: settings.geminiModel,
+                  question: req.question,
+                  retrievedResults: searchRes.results,
+                  priorMessages,
+                })
+              : synthesizeExtractiveAnswer({
+                  question: req.question,
+                  retrievedResults: searchRes.results,
+                  priorMessages,
+                });
+
+            const now = Date.now();
+            const userMsg: ChatMessageRecord = {
+              id: `msg_${crypto.randomUUID()}`,
+              conversationId,
+              role: 'user',
+              content: req.question,
+              mode: useGemini ? 'cloud_gemini' : 'local_extractive',
+              citations: [],
+              createdAt: now,
+            };
+            const assistantMsg: ChatMessageRecord = {
+              id: `msg_${crypto.randomUUID()}`,
+              conversationId,
+              role: 'assistant',
+              content: generated.answer,
+              mode: useGemini ? 'cloud_gemini' : 'local_extractive',
+              citations: generated.citations,
+              insufficientEvidence: generated.insufficientEvidence,
+              createdAt: now + 1,
+            };
+
+            await repo.saveConversationTurn(conversationId, req.question, userMsg, assistantMsg);
+
+            sendResponse({
+              ok: true,
+              data: {
+                conversationId,
+                userMessage: userMsg,
+                assistantMessage: assistantMsg,
+              },
+            } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'LIST_CONVERSATIONS': {
+            const list = await repo.listConversations();
+            sendResponse({ ok: true, data: list } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'GET_CONVERSATION_MESSAGES': {
+            const msgs = await repo.getConversationMessages(req.conversationId);
+            sendResponse({ ok: true, data: msgs } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'DELETE_CONVERSATION': {
+            await repo.deleteConversation(req.conversationId);
+            sendResponse({ ok: true, data: true } satisfies RuntimeResponse);
+            return;
+          }
+        }
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        sendResponse({ ok: false, error: message } satisfies RuntimeResponse);
+      }
+    })();
+
+    return true;
+  });
+});

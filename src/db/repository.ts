@@ -1,0 +1,635 @@
+import { chunkDocumentText } from '@/capture/chunker';
+import { computeContentHash, computeDocumentId } from '@/capture/hash';
+import { classifyPageCategory } from '@/capture/categorizer';
+import { normalizeDomainRule } from '@/privacy/sensitive-rules';
+import { countTermFrequencies, tokenizeText } from '@/search/tokenizer';
+import type {
+  BlockedDomainRecord,
+  ChatMessageRecord,
+  ChunkRecord,
+  ConversationRecord,
+  DocumentRecord,
+  EmbeddingRecord,
+  IndexingJobRecord,
+  KeywordIndexEntry,
+  PageCategory,
+  RewindSettings,
+  StorageStats,
+  VisitRecord,
+} from '@/types/domain';
+import { DEFAULT_SETTINGS, initializeDatabaseMetadata, type RewindDatabase } from './schema';
+
+export interface UpsertCapturedPageInput {
+  normalizedUrl: string;
+  canonicalUrl?: string;
+  domain: string;
+  title: string;
+  description: string;
+  text: string;
+  language?: string;
+  categoryHint?: PageCategory;
+  originalCharCount: number;
+  isTruncated: boolean;
+  referrerDomain?: string;
+  visitedAt?: number;
+}
+
+export interface UpsertCapturedPageResult {
+  documentId: string;
+  deduplicatedContent: boolean;
+  enqueuedJobId?: string;
+  chunkCount: number;
+}
+
+function buildKeywordEntries(
+  documentId: string,
+  title: string,
+  text: string,
+  domain: string,
+): KeywordIndexEntry[] {
+  const titleTokens = tokenizeText(`${title} ${domain}`);
+  const bodyTokens = tokenizeText(text);
+  const titleTf = countTermFrequencies(titleTokens);
+  const bodyTf = countTermFrequencies(bodyTokens);
+  const allTerms = new Set([...titleTf.keys(), ...bodyTf.keys()]);
+  const docLength = Math.max(1, titleTokens.length + bodyTokens.length);
+
+  const entries: KeywordIndexEntry[] = [];
+  for (const term of allTerms) {
+    entries.push({
+      term,
+      documentId,
+      tf: (bodyTf.get(term) ?? 0) + (titleTf.get(term) ?? 0),
+      titleTf: titleTf.get(term) ?? 0,
+      docLength,
+    });
+  }
+  return entries;
+}
+
+export class RewindRepository {
+  constructor(private readonly db: RewindDatabase) {}
+
+  async init(): Promise<void> {
+    await initializeDatabaseMetadata(this.db);
+  }
+
+  async getSettings(): Promise<RewindSettings> {
+    const existing = await this.db.settings.get('singleton');
+    if (existing) return existing;
+    const created: RewindSettings = { ...DEFAULT_SETTINGS, updatedAt: Date.now() };
+    await this.db.settings.put(created);
+    return created;
+  }
+
+  async updateSettings(patch: Partial<Omit<RewindSettings, 'id'>>): Promise<RewindSettings> {
+    const current = await this.getSettings();
+    const sanitizedPatch = { ...patch };
+    // Incognito recording remains disabled per privacy policy
+    if ('incognitoRecordingEnabled' in sanitizedPatch) {
+      sanitizedPatch.incognitoRecordingEnabled = false;
+    }
+    const next: RewindSettings = {
+      ...current,
+      ...sanitizedPatch,
+      id: 'singleton',
+      updatedAt: Date.now(),
+    };
+    await this.db.settings.put(next);
+    return next;
+  }
+
+  async getBlockedDomains(): Promise<BlockedDomainRecord[]> {
+    return this.db.blockedDomains.orderBy('addedAt').reverse().toArray();
+  }
+
+  async addBlockedDomain(rawDomain: string, reason: 'user' | 'default_sensitive' = 'user'): Promise<BlockedDomainRecord | null> {
+    const domain = normalizeDomainRule(rawDomain);
+    if (!domain) return null;
+    const record: BlockedDomainRecord = { domain, reason, addedAt: Date.now() };
+    await this.db.blockedDomains.put(record);
+    return record;
+  }
+
+  async removeBlockedDomain(rawDomain: string): Promise<void> {
+    const domain = normalizeDomainRule(rawDomain);
+    if (!domain) return;
+    await this.db.blockedDomains.delete(domain);
+  }
+
+  async upsertCapturedPage(input: UpsertCapturedPageInput): Promise<UpsertCapturedPageResult> {
+    const now = input.visitedAt ?? Date.now();
+    const documentId = await computeDocumentId(input.normalizedUrl);
+    const contentHash = await computeContentHash(input.title, input.text);
+    const category =
+      input.categoryHint ??
+      classifyPageCategory({
+        url: input.normalizedUrl,
+        domain: input.domain,
+        title: input.title,
+        description: input.description,
+        text: input.text,
+      });
+
+    return this.db.transaction(
+      'rw',
+      [
+        this.db.documents,
+        this.db.visits,
+        this.db.chunks,
+        this.db.embeddings,
+        this.db.keywordIndex,
+        this.db.indexingJobs,
+      ],
+      async () => {
+        const existing = await this.db.documents.get(documentId);
+
+        const visit: VisitRecord = {
+          documentId,
+          url: input.normalizedUrl,
+          domain: input.domain,
+          visitedAt: now,
+          referrerDomain: input.referrerDomain,
+          source: 'captured',
+        };
+        await this.db.visits.add(visit);
+
+        if (
+          existing &&
+          existing.source === 'captured' &&
+          existing.contentHash === contentHash &&
+          existing.chunkCount > 0
+        ) {
+          await this.db.documents.update(documentId, {
+            lastVisitedAt: Math.max(existing.lastVisitedAt, now),
+            visitCount: existing.visitCount + 1,
+            updatedAt: now,
+          });
+          return {
+            documentId,
+            deduplicatedContent: true,
+            chunkCount: existing.chunkCount,
+          };
+        }
+
+        // Content is new, updated, or upgrading from history_import metadata_only
+        await this.db.chunks.where('documentId').equals(documentId).delete();
+        await this.db.embeddings.where('documentId').equals(documentId).delete();
+        await this.db.keywordIndex.where('documentId').equals(documentId).delete();
+        await this.db.indexingJobs
+          .where('documentId')
+          .equals(documentId)
+          .and((job) => job.status === 'queued' || job.status === 'processing')
+          .modify({ status: 'cancelled', updatedAt: now });
+
+        const rawChunks = chunkDocumentText(input.title, input.text, {
+          targetTokens: 256,
+          overlapTokens: 32,
+        });
+
+        const chunkRecords: ChunkRecord[] = rawChunks.map((c) => ({
+          id: `${documentId}#${c.chunkIndex}`,
+          documentId,
+          chunkIndex: c.chunkIndex,
+          text: c.text,
+          tokenCount: c.tokenCount,
+          charStart: c.charStart,
+          charEnd: c.charEnd,
+          heading: c.heading,
+        }));
+
+        const keywordEntries = buildKeywordEntries(
+          documentId,
+          input.title,
+          `${input.description}\n${input.text}`,
+          input.domain,
+        );
+
+        const wordCount = input.text.trim() ? input.text.trim().split(/\s+/).length : 0;
+
+        const docRecord: DocumentRecord = {
+          id: documentId,
+          url: input.normalizedUrl,
+          canonicalUrl: input.canonicalUrl,
+          domain: input.domain,
+          title: input.title,
+          description: input.description,
+          text: input.text,
+          language: input.language,
+          category,
+          contentHash,
+          firstVisitedAt: existing ? Math.min(existing.firstVisitedAt, now) : now,
+          lastVisitedAt: existing ? Math.max(existing.lastVisitedAt, now) : now,
+          visitCount: existing ? existing.visitCount + 1 : 1,
+          wordCount,
+          charCount: input.text.length,
+          originalCharCount: input.originalCharCount,
+          isTruncated: input.isTruncated,
+          source: 'captured',
+          indexingStatus: chunkRecords.length > 0 ? 'keyword_indexed' : 'fully_indexed',
+          chunkCount: chunkRecords.length,
+          embeddedChunkCount: 0,
+          updatedAt: now,
+        };
+
+        await this.db.documents.put(docRecord);
+        if (chunkRecords.length > 0) {
+          await this.db.chunks.bulkPut(chunkRecords);
+        }
+        if (keywordEntries.length > 0) {
+          await this.db.keywordIndex.bulkPut(keywordEntries);
+        }
+
+        let enqueuedJobId: string | undefined;
+        if (chunkRecords.length > 0) {
+          enqueuedJobId = `job_${documentId}_${contentHash.slice(0, 8)}`;
+          const job: IndexingJobRecord = {
+            id: enqueuedJobId,
+            documentId,
+            type: 'index_document',
+            status: 'queued',
+            attempts: 0,
+            maxAttempts: 4,
+            nextRunAt: now,
+            createdAt: now,
+            updatedAt: now,
+          };
+          await this.db.indexingJobs.put(job);
+        }
+
+        return {
+          documentId,
+          deduplicatedContent: false,
+          enqueuedJobId,
+          chunkCount: chunkRecords.length,
+        };
+      },
+    );
+  }
+
+  /**
+   * Imports browser history metadata (URL + title + timestamp) without revisiting URLs
+   * or scraping remote pages. Keyword-indexes title and URL domain so imported history
+   * is immediately discoverable alongside captured memories.
+   */
+  async importHistoryMetadata(
+    items: Array<{
+      normalizedUrl: string;
+      domain: string;
+      title: string;
+      visitedAt: number;
+      visitCount?: number;
+    }>,
+  ): Promise<{ imported: number; skippedExisting: number }> {
+    let imported = 0;
+    let skippedExisting = 0;
+
+    for (const item of items) {
+      const documentId = await computeDocumentId(item.normalizedUrl);
+      const existing = await this.db.documents.get(documentId);
+      if (existing && existing.source === 'captured') {
+        skippedExisting++;
+        continue;
+      }
+
+      const title = item.title.trim() || item.normalizedUrl;
+      const contentHash = await computeContentHash(title, item.normalizedUrl);
+      const category = classifyPageCategory({
+        url: item.normalizedUrl,
+        domain: item.domain,
+        title,
+        text: '',
+      });
+      const keywordEntries = buildKeywordEntries(documentId, title, '', item.domain);
+
+      await this.db.transaction(
+        'rw',
+        [this.db.documents, this.db.visits, this.db.keywordIndex],
+        async () => {
+          const docRecord: DocumentRecord = {
+            id: documentId,
+            url: item.normalizedUrl,
+            domain: item.domain,
+            title,
+            description: 'Imported from browser history (metadata only — no historical page body).',
+            text: '',
+            category,
+            contentHash,
+            firstVisitedAt: existing ? Math.min(existing.firstVisitedAt, item.visitedAt) : item.visitedAt,
+            lastVisitedAt: existing ? Math.max(existing.lastVisitedAt, item.visitedAt) : item.visitedAt,
+            visitCount: Math.max(existing?.visitCount ?? 0, item.visitCount ?? 1),
+            wordCount: 0,
+            charCount: 0,
+            originalCharCount: 0,
+            isTruncated: false,
+            source: 'history_import',
+            indexingStatus: 'metadata_only',
+            chunkCount: 0,
+            embeddedChunkCount: 0,
+            updatedAt: Date.now(),
+          };
+          await this.db.documents.put(docRecord);
+          await this.db.visits.add({
+            documentId,
+            url: item.normalizedUrl,
+            domain: item.domain,
+            visitedAt: item.visitedAt,
+            source: 'history_import',
+          });
+          await this.db.keywordIndex.where('documentId').equals(documentId).delete();
+          if (keywordEntries.length > 0) {
+            await this.db.keywordIndex.bulkPut(keywordEntries);
+          }
+        },
+      );
+      imported++;
+    }
+
+    return { imported, skippedExisting };
+  }
+
+  async saveChunkEmbeddings(
+    documentId: string,
+    model: string,
+    embeddings: Array<{ chunkId: string; vector: Float32Array }>,
+  ): Promise<void> {
+    const now = Date.now();
+    await this.db.transaction(
+      'rw',
+      [this.db.embeddings, this.db.documents],
+      async () => {
+        const doc = await this.db.documents.get(documentId);
+        if (!doc) return; // Document was deleted while embedding ran
+
+        const records: EmbeddingRecord[] = embeddings.map((e) => {
+          const copy = new Float32Array(e.vector);
+          return {
+            chunkId: e.chunkId,
+            documentId,
+            model,
+            dimensions: copy.length,
+            vector: copy.buffer,
+            createdAt: now,
+          };
+        });
+
+        await this.db.embeddings.where('documentId').equals(documentId).delete();
+        if (records.length > 0) {
+          await this.db.embeddings.bulkPut(records);
+        }
+
+        await this.db.documents.update(documentId, {
+          embeddedChunkCount: records.length,
+          indexingStatus:
+            records.length >= doc.chunkCount && doc.chunkCount > 0 ? 'fully_indexed' : 'keyword_indexed',
+          updatedAt: now,
+        });
+      },
+    );
+  }
+
+  async deleteDocumentCascade(documentId: string): Promise<boolean> {
+    return this.db.transaction(
+      'rw',
+      [
+        this.db.documents,
+        this.db.visits,
+        this.db.chunks,
+        this.db.embeddings,
+        this.db.keywordIndex,
+        this.db.indexingJobs,
+      ],
+      async () => {
+        const existing = await this.db.documents.get(documentId);
+        if (!existing) return false;
+
+        await this.db.documents.delete(documentId);
+        await this.db.visits.where('documentId').equals(documentId).delete();
+        await this.db.chunks.where('documentId').equals(documentId).delete();
+        await this.db.embeddings.where('documentId').equals(documentId).delete();
+        await this.db.keywordIndex.where('documentId').equals(documentId).delete();
+        await this.db.indexingJobs.where('documentId').equals(documentId).delete();
+        return true;
+      },
+    );
+  }
+
+  async clearAllData(resetSettings = false): Promise<void> {
+    await this.db.transaction(
+      'rw',
+      [
+        this.db.documents,
+        this.db.visits,
+        this.db.chunks,
+        this.db.embeddings,
+        this.db.keywordIndex,
+        this.db.indexingJobs,
+        this.db.conversations,
+        this.db.messages,
+        this.db.blockedDomains,
+        this.db.settings,
+      ],
+      async () => {
+        await Promise.all([
+          this.db.documents.clear(),
+          this.db.visits.clear(),
+          this.db.chunks.clear(),
+          this.db.embeddings.clear(),
+          this.db.keywordIndex.clear(),
+          this.db.indexingJobs.clear(),
+          this.db.conversations.clear(),
+          this.db.messages.clear(),
+        ]);
+        if (resetSettings) {
+          await this.db.blockedDomains.clear();
+          await this.db.settings.put({ ...DEFAULT_SETTINGS, updatedAt: Date.now() });
+        }
+      },
+    );
+  }
+
+  async enforceRetentionAndBudget(now = Date.now()): Promise<{ deletedCount: number }> {
+    const settings = await this.getSettings();
+    let deletedCount = 0;
+
+    // 1. Time-based retention cleanup
+    if (settings.retentionDays > 0) {
+      const cutoff = now - settings.retentionDays * 24 * 60 * 60 * 1000;
+      const expiredDocs = await this.db.documents.where('lastVisitedAt').below(cutoff).toArray();
+      for (const doc of expiredDocs) {
+        if (await this.deleteDocumentCascade(doc.id)) {
+          deletedCount++;
+        }
+      }
+    }
+
+    // 2. Storage budget cleanup (evict oldest visited documents if above budget)
+    const budgetBytes = Math.max(10, settings.storageBudgetMb) * 1024 * 1024;
+    let stats = await this.getStorageStats();
+    if (stats.estimatedBytes > budgetBytes) {
+      const oldestFirst = await this.db.documents.orderBy('lastVisitedAt').toArray();
+      for (const doc of oldestFirst) {
+        if (stats.estimatedBytes <= budgetBytes) break;
+        const approxDocBytes =
+          doc.charCount * 2 + doc.chunkCount * (384 * 4 + 600) + 1024;
+        if (await this.deleteDocumentCascade(doc.id)) {
+          deletedCount++;
+          stats.estimatedBytes = Math.max(0, stats.estimatedBytes - approxDocBytes);
+        }
+      }
+    }
+
+    return { deletedCount };
+  }
+
+  async getStorageStats(): Promise<StorageStats> {
+    const [
+      documentCount,
+      visitCount,
+      chunkCount,
+      embeddingCount,
+      pendingJobs,
+      failedJobs,
+      settings,
+    ] = await Promise.all([
+      this.db.documents.count(),
+      this.db.visits.count(),
+      this.db.chunks.count(),
+      this.db.embeddings.count(),
+      this.db.indexingJobs.where('status').anyOf(['queued', 'processing']).count(),
+      this.db.indexingJobs.where('status').equals('failed').count(),
+      this.getSettings(),
+    ]);
+
+    let estimatedBytes = 0;
+    let quotaBytes = settings.storageBudgetMb * 1024 * 1024;
+
+    if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
+      try {
+        const est = await navigator.storage.estimate();
+        if (typeof est.usage === 'number') estimatedBytes = est.usage;
+        if (typeof est.quota === 'number') quotaBytes = est.quota;
+      } catch {
+        // Fallback below
+      }
+    }
+
+    if (estimatedBytes === 0) {
+      const docs = await this.db.documents.toArray();
+      const textBytes = docs.reduce((sum, d) => sum + d.charCount * 2 + d.title.length * 2 + 512, 0);
+      const vectorBytes = embeddingCount * 384 * 4;
+      const chunkBytes = chunkCount * 700;
+      estimatedBytes = textBytes + vectorBytes + chunkBytes;
+    }
+
+    return {
+      documentCount,
+      visitCount,
+      chunkCount,
+      embeddingCount,
+      pendingJobs,
+      failedJobs,
+      estimatedBytes,
+      quotaBytes,
+      budgetBytes: settings.storageBudgetMb * 1024 * 1024,
+    };
+  }
+
+  async getTimeline(options: {
+    limit?: number;
+    offset?: number;
+    domain?: string;
+    category?: PageCategory;
+  } = {}): Promise<{ documents: DocumentRecord[]; visitsByDoc: Record<string, VisitRecord[]>; total: number }> {
+    const limit = options.limit ?? 50;
+    const offset = options.offset ?? 0;
+
+    let allDocs = await this.db.documents.orderBy('lastVisitedAt').reverse().toArray();
+    if (options.domain) {
+      const target = normalizeDomainRule(options.domain);
+      allDocs = allDocs.filter((d) => d.domain === target || d.domain.endsWith(`.${target}`));
+    }
+    if (options.category) {
+      allDocs = allDocs.filter((d) => d.category === options.category);
+    }
+
+    const total = allDocs.length;
+    const sliced = allDocs.slice(offset, offset + limit);
+    const visitsByDoc: Record<string, VisitRecord[]> = {};
+
+    for (const doc of sliced) {
+      visitsByDoc[doc.id] = await this.db.visits
+        .where('documentId')
+        .equals(doc.id)
+        .reverse()
+        .limit(10)
+        .toArray();
+    }
+
+    return { documents: sliced, visitsByDoc, total };
+  }
+
+  async listConversations(): Promise<ConversationRecord[]> {
+    return this.db.conversations.orderBy('updatedAt').reverse().toArray();
+  }
+
+  async getConversationMessages(conversationId: string): Promise<ChatMessageRecord[]> {
+    return this.db.messages.where('conversationId').equals(conversationId).sortBy('createdAt');
+  }
+
+  async saveConversationTurn(
+    conversationId: string,
+    title: string,
+    userMessage: ChatMessageRecord,
+    assistantMessage: ChatMessageRecord,
+  ): Promise<void> {
+    const now = Date.now();
+    await this.db.transaction('rw', [this.db.conversations, this.db.messages], async () => {
+      const existing = await this.db.conversations.get(conversationId);
+      await this.db.conversations.put({
+        id: conversationId,
+        title: existing?.title ?? title.slice(0, 80),
+        createdAt: existing?.createdAt ?? now,
+        updatedAt: now,
+      });
+      await this.db.messages.bulkPut([userMessage, assistantMessage]);
+    });
+  }
+
+  async deleteConversation(conversationId: string): Promise<void> {
+    await this.db.transaction('rw', [this.db.conversations, this.db.messages], async () => {
+      await this.db.conversations.delete(conversationId);
+      await this.db.messages.where('conversationId').equals(conversationId).delete();
+    });
+  }
+
+  /**
+   * Exports user data safely as JSON. Never includes API keys or raw internal jobs.
+   */
+  async exportDataSafe(): Promise<Record<string, unknown>> {
+    const [settings, documents, visits, blockedDomains, conversations, messages] = await Promise.all([
+      this.getSettings(),
+      this.db.documents.toArray(),
+      this.db.visits.toArray(),
+      this.db.blockedDomains.toArray(),
+      this.db.conversations.toArray(),
+      this.db.messages.toArray(),
+    ]);
+
+    const { geminiApiKey: _redactedApiKey, ...safeSettings } = settings;
+
+    return {
+      exportedAt: new Date().toISOString(),
+      schemaVersion: 2,
+      settings: {
+        ...safeSettings,
+        hasGeminiApiKey: Boolean(_redactedApiKey),
+      },
+      blockedDomains,
+      documents,
+      visits,
+      conversations,
+      messages,
+    };
+  }
+}

@@ -1,0 +1,342 @@
+import { create } from 'zustand';
+import { applyThemePreference } from '@/lib/browser-compat';
+import { sendRuntimeMessage } from '@/lib/messaging';
+import type {
+  AiProviderMode,
+  BlockedDomainRecord,
+  ChatMessageRecord,
+  ConversationRecord,
+  DocumentRecord,
+  ModelStatus,
+  PageCategory,
+  RewindSettings,
+  SearchFilters,
+  SearchResult,
+  StorageStats,
+  VisitRecord,
+} from '@/types/domain';
+import type {
+  AskAiResponsePayload,
+  SearchResponsePayload,
+  TimelineResponsePayload,
+} from '@/types/messages';
+
+export type SidePanelTab = 'search' | 'ask' | 'timeline' | 'settings';
+
+interface RewindState {
+  initialized: boolean;
+  activeTab: SidePanelTab;
+  settings: RewindSettings | null;
+  modelStatus: ModelStatus | null;
+  storageStats: StorageStats | null;
+  blockedDomains: BlockedDomainRecord[];
+  activeTabDomain: string | null;
+
+  // Search state
+  searchQuery: string;
+  searchFilters: SearchFilters;
+  searchResults: SearchResult[];
+  interpretedFilters: SearchFilters;
+  searchDurationMs: number | null;
+  usedSemantic: boolean;
+  isSearching: boolean;
+  searchError: string | null;
+
+  // Ask AI state
+  conversations: ConversationRecord[];
+  activeConversationId: string | null;
+  messages: ChatMessageRecord[];
+  isAsking: boolean;
+  askError: string | null;
+
+  // Timeline state
+  timelineDocs: DocumentRecord[];
+  visitsByDoc: Record<string, VisitRecord[]>;
+  timelineTotal: number;
+  isLoadingTimeline: boolean;
+
+  // Actions
+  setActiveTab: (tab: SidePanelTab) => void;
+  bootstrap: () => Promise<void>;
+  refreshActiveTabDomain: () => Promise<void>;
+  refreshStatsAndModel: () => Promise<void>;
+  updateSettings: (patch: Partial<Omit<RewindSettings, 'id'>>) => Promise<void>;
+  toggleSiteRecording: (domain: string, enabled: boolean) => Promise<void>;
+  addBlockedDomain: (domain: string) => Promise<void>;
+  removeBlockedDomain: (domain: string) => Promise<void>;
+  setSearchQuery: (q: string) => void;
+  setSearchFilters: (f: SearchFilters) => void;
+  runSearch: (queryOverride?: string) => Promise<void>;
+  loadTimeline: (domain?: string, category?: PageCategory) => Promise<void>;
+  deleteDocument: (documentId: string) => Promise<void>;
+  warmupEmbeddings: () => Promise<void>;
+  askAi: (question: string, modeOverride?: AiProviderMode) => Promise<void>;
+  selectConversation: (conversationId: string | null) => Promise<void>;
+  deleteConversation: (conversationId: string) => Promise<void>;
+  importHistory: (daysBack?: number) => Promise<{ imported: number; skippedExisting: number }>;
+  exportData: () => Promise<Record<string, unknown>>;
+  clearAllData: (resetSettings?: boolean) => Promise<void>;
+}
+
+export const useRewindStore = create<RewindState>((set, get) => ({
+  initialized: false,
+  activeTab: 'search',
+  settings: null,
+  modelStatus: null,
+  storageStats: null,
+  blockedDomains: [],
+  activeTabDomain: null,
+
+  searchQuery: '',
+  searchFilters: {},
+  searchResults: [],
+  interpretedFilters: {},
+  searchDurationMs: null,
+  usedSemantic: false,
+  isSearching: false,
+  searchError: null,
+
+  conversations: [],
+  activeConversationId: null,
+  messages: [],
+  isAsking: false,
+  askError: null,
+
+  timelineDocs: [],
+  visitsByDoc: {},
+  timelineTotal: 0,
+  isLoadingTimeline: false,
+
+  setActiveTab: (tab) => set({ activeTab: tab }),
+
+  bootstrap: async () => {
+    try {
+      const [settings, modelStatus, storageStats, blockedDomains, conversations] = await Promise.all([
+        sendRuntimeMessage<RewindSettings>({ type: 'GET_SETTINGS' }),
+        sendRuntimeMessage<ModelStatus>({ type: 'GET_MODEL_STATUS' }),
+        sendRuntimeMessage<StorageStats>({ type: 'GET_STORAGE_STATS' }),
+        sendRuntimeMessage<BlockedDomainRecord[]>({ type: 'GET_BLOCKED_DOMAINS' }),
+        sendRuntimeMessage<ConversationRecord[]>({ type: 'LIST_CONVERSATIONS' }),
+      ]);
+      applyThemePreference(settings.theme);
+      set({
+        initialized: true,
+        settings,
+        modelStatus,
+        storageStats,
+        blockedDomains,
+        conversations,
+      });
+      await get().refreshActiveTabDomain();
+    } catch {
+      set({ initialized: true });
+    }
+  },
+
+  refreshActiveTabDomain: async () => {
+    if (typeof chrome === 'undefined' || !chrome.tabs?.query) return;
+    try {
+      const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+      const url = tabs[0]?.url;
+      if (!url || !/^https?:\/\//i.test(url)) {
+        set({ activeTabDomain: null });
+        return;
+      }
+      const host = new URL(url).hostname.toLowerCase().replace(/^www\./, '');
+      set({ activeTabDomain: host });
+    } catch {
+      set({ activeTabDomain: null });
+    }
+  },
+
+  refreshStatsAndModel: async () => {
+    const [modelStatus, storageStats] = await Promise.all([
+      sendRuntimeMessage<ModelStatus>({ type: 'GET_MODEL_STATUS' }),
+      sendRuntimeMessage<StorageStats>({ type: 'GET_STORAGE_STATS' }),
+    ]);
+    set({ modelStatus, storageStats });
+  },
+
+  updateSettings: async (patch) => {
+    const updated = await sendRuntimeMessage<RewindSettings>({
+      type: 'UPDATE_SETTINGS',
+      patch,
+    });
+    applyThemePreference(updated.theme);
+    set({ settings: updated });
+  },
+
+  toggleSiteRecording: async (domain, enabled) => {
+    const updated = await sendRuntimeMessage<RewindSettings>({
+      type: 'TOGGLE_SITE_RECORDING',
+      domain,
+      enabled,
+    });
+    set({ settings: updated });
+  },
+
+  addBlockedDomain: async (domain) => {
+    await sendRuntimeMessage({ type: 'ADD_BLOCKED_DOMAIN', domain });
+    const blockedDomains = await sendRuntimeMessage<BlockedDomainRecord[]>({
+      type: 'GET_BLOCKED_DOMAINS',
+    });
+    set({ blockedDomains });
+  },
+
+  removeBlockedDomain: async (domain) => {
+    await sendRuntimeMessage({ type: 'REMOVE_BLOCKED_DOMAIN', domain });
+    const blockedDomains = await sendRuntimeMessage<BlockedDomainRecord[]>({
+      type: 'GET_BLOCKED_DOMAINS',
+    });
+    set({ blockedDomains });
+  },
+
+  setSearchQuery: (q) => set({ searchQuery: q }),
+  setSearchFilters: (f) => set({ searchFilters: f }),
+
+  runSearch: async (queryOverride) => {
+    const query = (queryOverride ?? get().searchQuery).trim();
+    const filters = get().searchFilters;
+    if (queryOverride !== undefined) {
+      set({ searchQuery: queryOverride });
+    }
+    if (!query && !filters.domain && !filters.category && !filters.dateFrom) {
+      set({ searchResults: [], searchError: null, searchDurationMs: null });
+      return;
+    }
+
+    set({ isSearching: true, searchError: null });
+    try {
+      const res = await sendRuntimeMessage<SearchResponsePayload>({
+        type: 'SEARCH_MEMORIES',
+        query,
+        filters,
+        limit: 25,
+      });
+      set({
+        searchResults: res.results,
+        interpretedFilters: res.interpretedFilters,
+        searchDurationMs: res.durationMs,
+        usedSemantic: res.usedSemantic,
+        isSearching: false,
+      });
+    } catch (err) {
+      set({
+        isSearching: false,
+        searchError: err instanceof Error ? err.message : 'Search failed.',
+      });
+    }
+  },
+
+  loadTimeline: async (domain, category) => {
+    set({ isLoadingTimeline: true });
+    try {
+      const res = await sendRuntimeMessage<TimelineResponsePayload>({
+        type: 'GET_TIMELINE',
+        limit: 80,
+        offset: 0,
+        domain,
+        category,
+      });
+      set({
+        timelineDocs: res.documents,
+        visitsByDoc: res.visitsByDoc,
+        timelineTotal: res.total,
+        isLoadingTimeline: false,
+      });
+    } catch {
+      set({ isLoadingTimeline: false });
+    }
+  },
+
+  deleteDocument: async (documentId) => {
+    await sendRuntimeMessage({ type: 'DELETE_DOCUMENT', documentId });
+    set((s) => ({
+      searchResults: s.searchResults.filter((r) => r.document.id !== documentId),
+      timelineDocs: s.timelineDocs.filter((d) => d.id !== documentId),
+      timelineTotal: Math.max(0, s.timelineTotal - 1),
+    }));
+    await get().refreshStatsAndModel();
+  },
+
+  warmupEmbeddings: async () => {
+    const status = await sendRuntimeMessage<ModelStatus>({ type: 'WARMUP_EMBEDDINGS' });
+    set({ modelStatus: status });
+  },
+
+  askAi: async (question, modeOverride) => {
+    set({ isAsking: true, askError: null });
+    try {
+      const res = await sendRuntimeMessage<AskAiResponsePayload>({
+        type: 'ASK_AI',
+        question,
+        conversationId: get().activeConversationId ?? undefined,
+        modeOverride,
+      });
+      const conversations = await sendRuntimeMessage<ConversationRecord[]>({
+        type: 'LIST_CONVERSATIONS',
+      });
+      set((s) => ({
+        isAsking: false,
+        activeConversationId: res.conversationId,
+        conversations,
+        messages: [...s.messages, res.userMessage, res.assistantMessage],
+      }));
+    } catch (err) {
+      set({
+        isAsking: false,
+        askError: err instanceof Error ? err.message : 'Failed to answer question.',
+      });
+    }
+  },
+
+  selectConversation: async (conversationId) => {
+    if (!conversationId) {
+      set({ activeConversationId: null, messages: [], askError: null });
+      return;
+    }
+    const msgs = await sendRuntimeMessage<ChatMessageRecord[]>({
+      type: 'GET_CONVERSATION_MESSAGES',
+      conversationId,
+    });
+    set({ activeConversationId: conversationId, messages: msgs, askError: null });
+  },
+
+  deleteConversation: async (conversationId) => {
+    await sendRuntimeMessage({ type: 'DELETE_CONVERSATION', conversationId });
+    const conversations = await sendRuntimeMessage<ConversationRecord[]>({
+      type: 'LIST_CONVERSATIONS',
+    });
+    set((s) => ({
+      conversations,
+      activeConversationId: s.activeConversationId === conversationId ? null : s.activeConversationId,
+      messages: s.activeConversationId === conversationId ? [] : s.messages,
+    }));
+  },
+
+  importHistory: async (daysBack = 30) => {
+    const result = await sendRuntimeMessage<{ imported: number; skippedExisting: number }>({
+      type: 'IMPORT_BROWSER_HISTORY',
+      daysBack,
+    });
+    await get().refreshStatsAndModel();
+    return result;
+  },
+
+  exportData: async () => {
+    return sendRuntimeMessage<Record<string, unknown>>({ type: 'EXPORT_DATA' });
+  },
+
+  clearAllData: async (resetSettings = false) => {
+    await sendRuntimeMessage({ type: 'CLEAR_ALL_DATA', resetSettings });
+    set({
+      searchResults: [],
+      timelineDocs: [],
+      timelineTotal: 0,
+      conversations: [],
+      activeConversationId: null,
+      messages: [],
+    });
+    await get().bootstrap();
+  },
+}));

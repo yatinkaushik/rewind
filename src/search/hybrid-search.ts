@@ -1,0 +1,195 @@
+import type { RewindDatabase } from '@/db/schema';
+import { normalizeDomainRule } from '@/privacy/sensitive-rules';
+import type { DocumentRecord, SearchFilters } from '@/types/domain';
+import type { SearchResponsePayload } from '@/types/messages';
+import { searchBm25 } from './bm25';
+import { parseNaturalLanguageQuery } from './query-parser';
+import { fuseResultsRrf } from './rrf';
+import { tokenizeText } from './tokenizer';
+import { searchSemanticVectors, type VectorIndexCache } from './vector';
+
+export type QueryEmbedderFn = (query: string) => Promise<Float32Array | null>;
+
+export interface HybridSearchOptions {
+  explicitFilters?: SearchFilters;
+  limit?: number;
+  embedQuery?: QueryEmbedderFn;
+  vectorCache?: VectorIndexCache;
+  now?: number;
+}
+
+function mergeFilters(parsed: SearchFilters, explicit?: SearchFilters): SearchFilters {
+  return {
+    dateFrom: explicit?.dateFrom ?? parsed.dateFrom,
+    dateTo: explicit?.dateTo ?? parsed.dateTo,
+    domain: explicit?.domain ? normalizeDomainRule(explicit.domain) : parsed.domain,
+    category: explicit?.category ?? parsed.category,
+  };
+}
+
+function matchesFilters(doc: DocumentRecord, filters: SearchFilters): boolean {
+  if (filters.dateFrom !== undefined && doc.lastVisitedAt < filters.dateFrom) return false;
+  if (filters.dateTo !== undefined && doc.lastVisitedAt > filters.dateTo) return false;
+  if (filters.category !== undefined && doc.category !== filters.category) return false;
+  if (filters.domain) {
+    const target = normalizeDomainRule(filters.domain);
+    if (doc.domain !== target && !doc.domain.endsWith(`.${target}`)) return false;
+  }
+  return true;
+}
+
+/**
+ * Resolves candidate document IDs using IndexedDB indexes when filters are present,
+ * avoiding loading full document bodies across all 10k-50k stored pages.
+ */
+async function resolveCandidateDocIds(
+  db: RewindDatabase,
+  filters: SearchFilters,
+): Promise<Set<string>> {
+  let candidates: DocumentRecord[];
+
+  if (filters.category) {
+    candidates = await db.documents.where('category').equals(filters.category).toArray();
+  } else if (filters.domain) {
+    const target = normalizeDomainRule(filters.domain);
+    candidates = await db.documents
+      .filter((d) => d.domain === target || d.domain.endsWith(`.${target}`))
+      .toArray();
+  } else if (filters.dateFrom !== undefined || filters.dateTo !== undefined) {
+    const low = filters.dateFrom ?? 0;
+    const high = filters.dateTo ?? Number.MAX_SAFE_INTEGER;
+    candidates = await db.documents.where('lastVisitedAt').between(low, high, true, true).toArray();
+  } else {
+    candidates = [];
+  }
+
+  const ids = new Set<string>();
+  for (const doc of candidates) {
+    if (matchesFilters(doc, filters)) ids.add(doc.id);
+  }
+  return ids;
+}
+
+/**
+ * Executes hybrid BM25 + dense vector semantic search with Reciprocal Rank Fusion (k=60).
+ * Only fetches full DocumentRecords for the top candidate IDs (O(top-K) document reads).
+ */
+export async function executeHybridSearch(
+  db: RewindDatabase,
+  rawQuery: string,
+  options: HybridSearchOptions = {},
+): Promise<SearchResponsePayload> {
+  const startMs = performance.now();
+  const now = options.now ?? Date.now();
+  const limit = Math.max(1, Math.min(100, options.limit ?? 20));
+
+  const parsed = parseNaturalLanguageQuery(rawQuery, now);
+  const filters = mergeFilters(parsed.extractedFilters, options.explicitFilters);
+  const hasFilters =
+    filters.dateFrom !== undefined ||
+    filters.dateTo !== undefined ||
+    filters.domain !== undefined ||
+    filters.category !== undefined;
+
+  const totalDocCount = await db.documents.count();
+  if (totalDocCount === 0) {
+    return {
+      results: [],
+      interpretedFilters: filters,
+      cleanedQuery: parsed.cleanedQuery.trim(),
+      durationMs: Math.round((performance.now() - startMs) * 100) / 100,
+      usedSemantic: false,
+    };
+  }
+
+  const filterSet = hasFilters ? await resolveCandidateDocIds(db, filters) : undefined;
+  const searchText = parsed.cleanedQuery.trim();
+
+  // Filter-only query (no remaining content query terms)
+  if (!searchText || (filterSet && filterSet.size === 0)) {
+    const matchedDocs = filterSet
+      ? ((await db.documents.bulkGet(Array.from(filterSet))).filter(Boolean) as DocumentRecord[])
+      : await db.documents.orderBy('lastVisitedAt').reverse().limit(limit).toArray();
+
+    matchedDocs.sort((a, b) => b.lastVisitedAt - a.lastVisitedAt);
+    const sliced = matchedDocs.slice(0, limit);
+
+    return {
+      results: sliced.map((doc) => ({
+        document: doc,
+        score: 1,
+        keywordScore: 0,
+        semanticScore: 0,
+        snippet: (doc.description || doc.text || doc.title).slice(0, 220),
+        matchedTerms: [],
+        matchSource: 'keyword',
+      })),
+      interpretedFilters: filters,
+      cleanedQuery: searchText,
+      durationMs: Math.round((performance.now() - startMs) * 100) / 100,
+      usedSemantic: false,
+    };
+  }
+
+  const [keywordHits, queryVector] = await Promise.all([
+    searchBm25(db, searchText, totalDocCount, { candidateDocIds: filterSet }),
+    options.embedQuery ? options.embedQuery(searchText).catch(() => null) : Promise.resolve(null),
+  ]);
+
+  let semanticHits = [] as Awaited<ReturnType<typeof searchSemanticVectors>>;
+  let usedSemantic = false;
+
+  if (queryVector && queryVector.length > 0) {
+    semanticHits = await searchSemanticVectors(db, queryVector, {
+      candidateDocIds: filterSet,
+      cache: options.vectorCache,
+      minScore: 0.12,
+    });
+    usedSemantic = semanticHits.length > 0;
+  }
+
+  const topKw = keywordHits.slice(0, limit * 3);
+  const topSem = semanticHits.slice(0, limit * 3);
+
+  // Fetch ONLY the candidate winning DocumentRecords & chunks needed for ranking + snippets
+  const winningDocIds = Array.from(
+    new Set([...topKw.map((h) => h.documentId), ...topSem.map((h) => h.documentId)]),
+  );
+
+  const documentsById = new Map<string, DocumentRecord>();
+  if (winningDocIds.length > 0) {
+    const fetchedDocs = await db.documents.bulkGet(winningDocIds);
+    for (const doc of fetchedDocs) {
+      if (doc) documentsById.set(doc.id, doc);
+    }
+  }
+
+  const chunkIdsToLoad = topSem.map((h) => h.bestChunkId);
+  const chunkTextById = new Map<string, string>();
+  if (chunkIdsToLoad.length > 0) {
+    const chunks = await db.chunks.bulkGet(chunkIdsToLoad);
+    for (const c of chunks) {
+      if (c) chunkTextById.set(c.id, c.text);
+    }
+  }
+
+  const queryTerms = Array.from(new Set(tokenizeText(searchText)));
+  const fused = fuseResultsRrf({
+    keywordHits: topKw,
+    semanticHits: topSem,
+    documentsById,
+    chunkTextById,
+    queryTerms,
+    categoryBoosts: parsed.categoryBoosts,
+    k: 60,
+    now,
+  });
+
+  return {
+    results: fused.slice(0, limit),
+    interpretedFilters: filters,
+    cleanedQuery: searchText,
+    durationMs: Math.round((performance.now() - startMs) * 100) / 100,
+    usedSemantic,
+  };
+}

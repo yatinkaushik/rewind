@@ -1,0 +1,203 @@
+export type PageCategory =
+  | 'article'
+  | 'documentation'
+  | 'blog'
+  | 'product'
+  | 'job'
+  | 'forum'
+  | 'reference'
+  | 'general';
+
+export type IndexingStatus =
+  | 'pending'
+  | 'keyword_indexed'
+  | 'fully_indexed'
+  | 'metadata_only'
+  | 'failed';
+
+export type DocumentSource = 'captured' | 'history_import';
+
+export interface DocumentRecord {
+  id: string; // Deterministic hash/id derived from normalized URL
+  url: string; // Sanitized normalized URL
+  canonicalUrl?: string;
+  domain: string;
+  title: string;
+  description: string;
+  text: string;
+  language?: string;
+  category: PageCategory;
+  contentHash: string;
+  firstVisitedAt: number;
+  lastVisitedAt: number;
+  visitCount: number;
+  wordCount: number;
+  charCount: number;
+  originalCharCount: number;
+  isTruncated: boolean;
+  source: DocumentSource;
+  indexingStatus: IndexingStatus;
+  chunkCount: number;
+  embeddedChunkCount: number;
+  updatedAt: number;
+}
+
+export interface VisitRecord {
+  id?: number;
+  documentId: string;
+  url: string;
+  domain: string;
+  visitedAt: number;
+  referrerDomain?: string;
+  source: DocumentSource;
+}
+
+export interface ChunkRecord {
+  id: string; // `${documentId}#${index}`
+  documentId: string;
+  chunkIndex: number;
+  text: string;
+  tokenCount: number;
+  charStart: number;
+  charEnd: number;
+  heading?: string;
+}
+
+export interface EmbeddingRecord {
+  chunkId: string;
+  documentId: string;
+  model: string;
+  dimensions: number;
+  vector: ArrayBuffer; // Float32Array serialized bytes (normalized unit vector)
+  createdAt: number;
+}
+
+export interface KeywordIndexEntry {
+  term: string;
+  documentId: string;
+  tf: number; // Term frequency in document
+  titleTf: number; // Term frequency in title
+  docLength: number; // Total tokens in document
+}
+
+export type JobStatus = 'queued' | 'processing' | 'completed' | 'failed' | 'cancelled';
+
+export interface IndexingJobRecord {
+  id: string;
+  documentId: string;
+  type: 'index_document' | 'reembed_document';
+  status: JobStatus;
+  attempts: number;
+  maxAttempts: number;
+  nextRunAt: number;
+  lockedAt?: number;
+  lastError?: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CategoryRecord {
+  id: PageCategory;
+  label: string;
+  documentCount: number;
+  updatedAt: number;
+}
+
+export interface BlockedDomainRecord {
+  domain: string; // normalized lowercase hostname or rule
+  reason: 'user' | 'default_sensitive';
+  addedAt: number;
+}
+
+export interface ConversationRecord {
+  id: string;
+  title: string;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface Citation {
+  documentId: string;
+  url: string;
+  title: string;
+  domain: string;
+  snippet: string;
+  visitedAt: number;
+}
+
+export interface ChatMessageRecord {
+  id: string;
+  conversationId: string;
+  role: 'user' | 'assistant';
+  content: string;
+  mode: 'local_extractive' | 'local_generative' | 'cloud_gemini';
+  citations: Citation[];
+  insufficientEvidence?: boolean;
+  createdAt: number;
+}
+
+export type ThemePreference = 'system' | 'light' | 'dark';
+export type AiProviderMode = 'local_extractive' | 'cloud_gemini';
+
+export interface RewindSettings {
+  id: 'singleton';
+  onboardingCompleted: boolean;
+  recordingConsentGranted: boolean;
+  recordingEnabled: boolean;
+  incognitoRecordingEnabled: boolean; // Always forced false by default
+  sensitiveExclusionsEnabled: boolean;
+  retentionDays: number; // Default 90
+  storageBudgetMb: number; // Default 500
+  theme: ThemePreference;
+  aiMode: AiProviderMode;
+  cloudOptInConfirmed: boolean;
+  geminiApiKey?: string; // Stored locally only; stripped from exports/logs
+  geminiModel: string;
+  embeddingModel: string;
+  perSiteDisabledDomains: string[];
+  updatedAt: number;
+}
+
+export interface SchemaMetaRecord {
+  key: string;
+  value: string;
+  updatedAt: number;
+}
+
+export interface ModelStatus {
+  state: 'idle' | 'loading' | 'ready' | 'fallback_keyword' | 'error';
+  modelId: string;
+  backend: 'webgpu' | 'wasm' | 'none';
+  progress: number; // 0..100
+  message: string;
+  lastError?: string;
+}
+
+export interface SearchFilters {
+  dateFrom?: number;
+  dateTo?: number;
+  domain?: string;
+  category?: PageCategory;
+}
+
+export interface SearchResult {
+  document: DocumentRecord;
+  score: number;
+  keywordScore: number;
+  semanticScore: number;
+  snippet: string;
+  matchedTerms: string[];
+  matchSource: 'hybrid' | 'keyword' | 'semantic';
+}
+
+export interface StorageStats {
+  documentCount: number;
+  visitCount: number;
+  chunkCount: number;
+  embeddingCount: number;
+  pendingJobs: number;
+  failedJobs: number;
+  estimatedBytes: number;
+  quotaBytes: number;
+  budgetBytes: number;
+}

@@ -1,0 +1,303 @@
+import type {
+  AiProviderMode,
+  ChatMessageRecord,
+  DocumentRecord,
+  ModelStatus,
+  PageCategory,
+  RewindSettings,
+  SearchFilters,
+  SearchResult,
+  StorageStats,
+  VisitRecord,
+} from './domain';
+
+export interface CapturePagePayload {
+  url: string;
+  canonicalUrl?: string;
+  title: string;
+  description: string;
+  text: string;
+  language?: string;
+  categoryHint?: PageCategory;
+  originalCharCount: number;
+  isTruncated: boolean;
+  hasPasswordField: boolean;
+  isLikelyAuthOrCheckout: boolean;
+  referrerDomain?: string;
+  isSpaNavigation?: boolean;
+}
+
+export type RuntimeRequest =
+  | { type: 'PING' }
+  | { type: 'CAPTURE_PAGE'; payload: CapturePagePayload }
+  | { type: 'GET_SETTINGS' }
+  | { type: 'UPDATE_SETTINGS'; patch: Partial<Omit<RewindSettings, 'id'>> }
+  | { type: 'TOGGLE_SITE_RECORDING'; domain: string; enabled: boolean }
+  | { type: 'ADD_BLOCKED_DOMAIN'; domain: string }
+  | { type: 'REMOVE_BLOCKED_DOMAIN'; domain: string }
+  | { type: 'GET_BLOCKED_DOMAINS' }
+  | { type: 'SEARCH_MEMORIES'; query: string; filters?: SearchFilters; limit?: number }
+  | { type: 'GET_TIMELINE'; limit?: number; offset?: number; domain?: string; category?: PageCategory }
+  | { type: 'DELETE_DOCUMENT'; documentId: string }
+  | { type: 'CLEAR_ALL_DATA'; resetSettings?: boolean }
+  | { type: 'EXPORT_DATA' }
+  | { type: 'GET_STORAGE_STATS' }
+  | { type: 'GET_MODEL_STATUS' }
+  | { type: 'WARMUP_EMBEDDINGS' }
+  | { type: 'IMPORT_BROWSER_HISTORY'; daysBack?: number }
+  | {
+      type: 'ASK_AI';
+      question: string;
+      conversationId?: string;
+      modeOverride?: AiProviderMode;
+    }
+  | { type: 'LIST_CONVERSATIONS' }
+  | { type: 'GET_CONVERSATION_MESSAGES'; conversationId: string }
+  | { type: 'DELETE_CONVERSATION'; conversationId: string }
+  | { type: 'TRIGGER_QUEUE_PROCESSING' }
+  | { type: 'OFFSCREEN_INIT_EMBEDDER'; modelId: string }
+  | { type: 'OFFSCREEN_EMBED_TEXTS'; texts: string[]; modelId: string }
+  | { type: 'OFFSCREEN_MODEL_STATUS'; status: ModelStatus };
+
+export interface RuntimeResponse<T = unknown> {
+  ok: boolean;
+  data?: T;
+  error?: string;
+}
+
+const VALID_TYPES = new Set<string>([
+  'PING',
+  'CAPTURE_PAGE',
+  'GET_SETTINGS',
+  'UPDATE_SETTINGS',
+  'TOGGLE_SITE_RECORDING',
+  'ADD_BLOCKED_DOMAIN',
+  'REMOVE_BLOCKED_DOMAIN',
+  'GET_BLOCKED_DOMAINS',
+  'SEARCH_MEMORIES',
+  'GET_TIMELINE',
+  'DELETE_DOCUMENT',
+  'CLEAR_ALL_DATA',
+  'EXPORT_DATA',
+  'GET_STORAGE_STATS',
+  'GET_MODEL_STATUS',
+  'WARMUP_EMBEDDINGS',
+  'IMPORT_BROWSER_HISTORY',
+  'ASK_AI',
+  'LIST_CONVERSATIONS',
+  'GET_CONVERSATION_MESSAGES',
+  'DELETE_CONVERSATION',
+  'TRIGGER_QUEUE_PROCESSING',
+  'OFFSCREEN_INIT_EMBEDDER',
+  'OFFSCREEN_EMBED_TEXTS',
+  'OFFSCREEN_MODEL_STATUS',
+]);
+
+const MAX_TEXT_CHARS = 250_000;
+const MAX_URL_CHARS = 4_096;
+const MAX_QUERY_CHARS = 2_000;
+
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/**
+ * Runtime validation of incoming cross-context messages to defend against
+ * malformed payloads, prototype pollution, or oversized spoofed inputs.
+ */
+export function validateRuntimeRequest(raw: unknown): RuntimeRequest | null {
+  if (!isPlainObject(raw)) return null;
+  if (typeof raw.type !== 'string' || !VALID_TYPES.has(raw.type)) return null;
+
+  switch (raw.type) {
+    case 'PING':
+    case 'GET_SETTINGS':
+    case 'GET_BLOCKED_DOMAINS':
+    case 'EXPORT_DATA':
+    case 'GET_STORAGE_STATS':
+    case 'GET_MODEL_STATUS':
+    case 'WARMUP_EMBEDDINGS':
+    case 'LIST_CONVERSATIONS':
+    case 'TRIGGER_QUEUE_PROCESSING':
+      return { type: raw.type } as RuntimeRequest;
+
+    case 'CAPTURE_PAGE': {
+      if (!isPlainObject(raw.payload)) return null;
+      const p = raw.payload;
+      if (
+        typeof p.url !== 'string' ||
+        p.url.length === 0 ||
+        p.url.length > MAX_URL_CHARS ||
+        typeof p.title !== 'string' ||
+        typeof p.description !== 'string' ||
+        typeof p.text !== 'string' ||
+        p.text.length > MAX_TEXT_CHARS ||
+        typeof p.originalCharCount !== 'number' ||
+        !Number.isFinite(p.originalCharCount) ||
+        typeof p.isTruncated !== 'boolean' ||
+        typeof p.hasPasswordField !== 'boolean' ||
+        typeof p.isLikelyAuthOrCheckout !== 'boolean'
+      ) {
+        return null;
+      }
+      return {
+        type: 'CAPTURE_PAGE',
+        payload: {
+          url: p.url,
+          canonicalUrl: typeof p.canonicalUrl === 'string' ? p.canonicalUrl.slice(0, MAX_URL_CHARS) : undefined,
+          title: p.title.slice(0, 500),
+          description: p.description.slice(0, 2000),
+          text: p.text,
+          language: typeof p.language === 'string' ? p.language.slice(0, 32) : undefined,
+          categoryHint: typeof p.categoryHint === 'string' ? (p.categoryHint as PageCategory) : undefined,
+          originalCharCount: p.originalCharCount,
+          isTruncated: p.isTruncated,
+          hasPasswordField: p.hasPasswordField,
+          isLikelyAuthOrCheckout: p.isLikelyAuthOrCheckout,
+          referrerDomain: typeof p.referrerDomain === 'string' ? p.referrerDomain.slice(0, 255) : undefined,
+          isSpaNavigation: typeof p.isSpaNavigation === 'boolean' ? p.isSpaNavigation : undefined,
+        },
+      };
+    }
+
+    case 'UPDATE_SETTINGS': {
+      if (!isPlainObject(raw.patch)) return null;
+      // Reject own prototype-polluting keys without triggering inherited Object.prototype checks
+      if (
+        Object.hasOwn(raw.patch, '__proto__') ||
+        Object.hasOwn(raw.patch, 'constructor') ||
+        Object.hasOwn(raw.patch, 'prototype') ||
+        Object.hasOwn(raw.patch, 'id')
+      ) {
+        return null;
+      }
+      return { type: 'UPDATE_SETTINGS', patch: raw.patch as Partial<Omit<RewindSettings, 'id'>> };
+    }
+
+    case 'TOGGLE_SITE_RECORDING': {
+      if (typeof raw.domain !== 'string' || raw.domain.length === 0 || typeof raw.enabled !== 'boolean') {
+        return null;
+      }
+      return { type: 'TOGGLE_SITE_RECORDING', domain: raw.domain.slice(0, 255), enabled: raw.enabled };
+    }
+
+    case 'ADD_BLOCKED_DOMAIN':
+    case 'REMOVE_BLOCKED_DOMAIN': {
+      if (typeof raw.domain !== 'string' || raw.domain.trim().length === 0 || raw.domain.length > 255) {
+        return null;
+      }
+      return { type: raw.type, domain: raw.domain.trim() };
+    }
+
+    case 'SEARCH_MEMORIES': {
+      if (typeof raw.query !== 'string' || raw.query.length > MAX_QUERY_CHARS) return null;
+      const limit =
+        typeof raw.limit === 'number' && Number.isFinite(raw.limit)
+          ? Math.max(1, Math.min(100, Math.floor(raw.limit)))
+          : undefined;
+      return {
+        type: 'SEARCH_MEMORIES',
+        query: raw.query,
+        filters: isPlainObject(raw.filters) ? (raw.filters as SearchFilters) : undefined,
+        limit,
+      };
+    }
+
+    case 'GET_TIMELINE': {
+      return {
+        type: 'GET_TIMELINE',
+        limit: typeof raw.limit === 'number' ? Math.max(1, Math.min(200, Math.floor(raw.limit))) : 50,
+        offset: typeof raw.offset === 'number' ? Math.max(0, Math.floor(raw.offset)) : 0,
+        domain: typeof raw.domain === 'string' ? raw.domain.slice(0, 255) : undefined,
+        category: typeof raw.category === 'string' ? (raw.category as PageCategory) : undefined,
+      };
+    }
+
+    case 'DELETE_DOCUMENT': {
+      if (typeof raw.documentId !== 'string' || raw.documentId.length === 0 || raw.documentId.length > 128) {
+        return null;
+      }
+      return { type: 'DELETE_DOCUMENT', documentId: raw.documentId };
+    }
+
+    case 'CLEAR_ALL_DATA': {
+      return { type: 'CLEAR_ALL_DATA', resetSettings: Boolean(raw.resetSettings) };
+    }
+
+    case 'IMPORT_BROWSER_HISTORY': {
+      const daysBack =
+        typeof raw.daysBack === 'number' && Number.isFinite(raw.daysBack)
+          ? Math.max(1, Math.min(365, Math.floor(raw.daysBack)))
+          : 30;
+      return { type: 'IMPORT_BROWSER_HISTORY', daysBack };
+    }
+
+    case 'ASK_AI': {
+      if (typeof raw.question !== 'string' || raw.question.trim().length === 0 || raw.question.length > MAX_QUERY_CHARS) {
+        return null;
+      }
+      return {
+        type: 'ASK_AI',
+        question: raw.question.trim(),
+        conversationId: typeof raw.conversationId === 'string' ? raw.conversationId.slice(0, 128) : undefined,
+        modeOverride:
+          raw.modeOverride === 'local_extractive' || raw.modeOverride === 'cloud_gemini'
+            ? raw.modeOverride
+            : undefined,
+      };
+    }
+
+    case 'GET_CONVERSATION_MESSAGES':
+    case 'DELETE_CONVERSATION': {
+      if (typeof raw.conversationId !== 'string' || raw.conversationId.length === 0) return null;
+      return { type: raw.type, conversationId: raw.conversationId.slice(0, 128) };
+    }
+
+    case 'OFFSCREEN_INIT_EMBEDDER': {
+      if (typeof raw.modelId !== 'string' || raw.modelId.length === 0) return null;
+      return { type: 'OFFSCREEN_INIT_EMBEDDER', modelId: raw.modelId.slice(0, 200) };
+    }
+
+    case 'OFFSCREEN_EMBED_TEXTS': {
+      if (
+        !Array.isArray(raw.texts) ||
+        raw.texts.length > 64 ||
+        !raw.texts.every((t) => typeof t === 'string' && t.length <= 16_000) ||
+        typeof raw.modelId !== 'string'
+      ) {
+        return null;
+      }
+      return { type: 'OFFSCREEN_EMBED_TEXTS', texts: raw.texts, modelId: raw.modelId };
+    }
+
+    case 'OFFSCREEN_MODEL_STATUS': {
+      if (!isPlainObject(raw.status)) return null;
+      return { type: 'OFFSCREEN_MODEL_STATUS', status: raw.status as unknown as ModelStatus };
+    }
+
+    default:
+      return null;
+  }
+}
+
+export interface SearchResponsePayload {
+  results: SearchResult[];
+  interpretedFilters: SearchFilters;
+  cleanedQuery: string;
+  durationMs: number;
+  usedSemantic: boolean;
+}
+
+export interface TimelineResponsePayload {
+  documents: DocumentRecord[];
+  visitsByDoc: Record<string, VisitRecord[]>;
+  total: number;
+}
+
+export interface AskAiResponsePayload {
+  conversationId: string;
+  userMessage: ChatMessageRecord;
+  assistantMessage: ChatMessageRecord;
+}
+
+export type { StorageStats };
