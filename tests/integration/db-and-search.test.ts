@@ -304,4 +304,38 @@ describe('Database, Queue, and Hybrid Retrieval Integration', () => {
     expect(msgs[1]?.content).not.toContain('Ephemeral Research Note');
     expect(msgs[1]?.content).toContain('redacted');
   });
+
+  it('isolates incompatible model vectors and safely migrates documents on model switch', async () => {
+    const up = await repo.upsertCapturedPage({
+      normalizedUrl: 'https://docs.example.com/multilingual-test',
+      domain: 'docs.example.com',
+      title: 'Python Asyncio Guide',
+      description: 'Async guide',
+      text: 'Using asyncio TaskGroup in Python 3.12 for concurrent operations.',
+      originalCharCount: 64,
+      isTruncated: false,
+    });
+    const chunks = await db.chunks.where('documentId').equals(up.documentId).toArray();
+    await repo.saveChunkEmbeddings(up.documentId, 'Xenova/all-MiniLM-L6-v2', [
+      { chunkId: chunks[0]!.id, vector: deterministicTestEmbed(chunks[0]!.text) },
+    ]);
+
+    // Searching with a DIFFERENT modelId must NOT compare against all-MiniLM-L6-v2 vectors
+    const mismatchedSearch = await executeHybridSearch(db, 'concurrent operations', {
+      modelId: 'Xenova/multilingual-e5-small',
+      embedQuery: async () => deterministicTestEmbed('concurrent operations'),
+    });
+    expect(mismatchedSearch.usedSemantic).toBe(false);
+
+    // Migrating preserves documents, visits, and keyword search while queuing re-embedding
+    const migration = await repo.migrateEmbeddingModel('Xenova/multilingual-e5-small');
+    expect(migration.requeuedDocuments).toBe(1);
+    expect(await db.documents.get(up.documentId)).toBeDefined();
+    expect(await db.embeddings.count()).toBe(0);
+    expect(await db.indexingJobs.where('status').equals('queued').count()).toBe(1);
+
+    // Keyword search remains immediately operational during migration
+    const kwDuringMig = await executeHybridSearch(db, 'TaskGroup Python');
+    expect(kwDuringMig.results).toHaveLength(1);
+  });
 });

@@ -9,6 +9,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { EMBEDDING_MODEL_REGISTRY, getEmbeddingModelSpec } from '@/ai/constants';
 import { useRewindStore } from '@/state/useRewindStore';
 import type { ThemePreference } from '@/types/domain';
 
@@ -32,6 +33,7 @@ export const SettingsView: React.FC = () => {
     addBlockedDomain,
     removeBlockedDomain,
     warmupEmbeddings,
+    switchEmbeddingModel,
     importHistory,
     exportData,
     clearAllData,
@@ -259,6 +261,37 @@ export const SettingsView: React.FC = () => {
               </div>
             </>
           )}
+        </div>
+
+        <div className="space-y-1.5">
+          <label className="block space-y-1">
+            <span className="text-[11px] text-[var(--rw-text-muted)]">Local AI Embedding Model</span>
+            <select
+              aria-label="Select local embedding model"
+              value={settings.embeddingModel}
+              onChange={async (e) => {
+                const nextId = e.target.value;
+                const spec = getEmbeddingModelSpec(nextId);
+                setStatusNote(
+                  `Switching to ${spec.id} (~${spec.approxDownloadMb} MB download). Re-indexing queued in background...`,
+                );
+                const mig = await switchEmbeddingModel(nextId);
+                setStatusNote(
+                  `Active model: ${spec.id}. ${mig.requeuedDocuments} existing page(s) queued for background re-embedding; keyword search remains active.`,
+                );
+              }}
+              className="w-full px-2 py-1.5 rounded border border-[var(--rw-border)] bg-[var(--rw-bg)]"
+            >
+              {Object.values(EMBEDDING_MODEL_REGISTRY).map((spec) => (
+                <option key={spec.id} value={spec.id}>
+                  {spec.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          <p className="text-[10px] text-[var(--rw-text-muted)]">
+            {getEmbeddingModelSpec(settings.embeddingModel).description}
+          </p>
         </div>
 
         <button

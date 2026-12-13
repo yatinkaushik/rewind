@@ -1,10 +1,25 @@
 # Rewind — Session Handoff & Task Tracker
 
-**Last Updated:** 2026-12-13  
+**Last Updated:** 2026-12-13 (Session 3 — Intelligence Upgrade & Product Expansion)  
 **Branch:** `main`  
-**Version:** `0.2.0` (Beta Release Candidate)
+**Base Verified Release:** `0.2.0` (`e18eb1e`)  
+**Current Milestone:** Session 3 Phase 1 (Multilingual Semantic Search verified)
 
-## Task Tracker
+## Session 3 Task Tracker
+
+| Phase | Scope | Status | Verification |
+| :--- | :--- | :--- | :--- |
+| S3 Phase 0 | Independent source audit (`docs/CODE_AUDIT.md`), deleted-memory message redaction, CSS-hidden DOM exclusion, settings sanitization | Completed & committed (`d169c51`) | `typecheck`, `vitest` (33/33), `build` passed |
+| S3 Phase 1 | Multilingual semantic search (`Xenova/multilingual-e5-small` optional ~113 MB model, `query:`/`passage:` prefixes, strict model vector isolation, durable `reembed_document` migration) | Completed & verified | `vitest` (35/35); real Chromium 108-doc/34-query eval: Hindi/Hinglish Hybrid R@5 `73.5% -> 100.0%` (Held-out `50.0% -> 100.0%`), EN-25 R@5 `100.0%`, offline WASM `3589 ms` |
+| S3 Phase 2 | Intelligent search ranking & Hinglish/local-TZ date parsing | Pending | — |
+| S3 Phase 3 | PDF memory support (PDF.js local + HTTP/S, page citations) | Pending | — |
+| S3 Phase 4 | Browser omnibox (`rw`) integration | Pending | — |
+| S3 Phase 5 | Smart collections & automatic topic clustering | Pending | — |
+| S3 Phase 6 | Versioned portable backup & restore | Pending | — |
+| S3 Phase 7 | Browsing session reconstruction | Pending | — |
+| S3 Phase 8–14 | UI polish, optional P2 triage, docs, `v0.3.0` regression & packaging | Pending | — |
+
+## Session 2 Historical Task Tracker (`v0.2.0`)
 
 | Phase | Scope | Status | Verification |
 | :--- | :--- | :--- | :--- |

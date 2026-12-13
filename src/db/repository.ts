@@ -388,6 +388,75 @@ export class RewindRepository {
     );
   }
 
+  async migrateEmbeddingModel(targetModelId: string): Promise<{
+    previousModelId: string;
+    requeuedDocuments: number;
+  }> {
+    const now = Date.now();
+    const current = await this.getSettings();
+    const previousModelId = current.embeddingModel;
+
+    return this.db.transaction(
+      'rw',
+      [this.db.settings, this.db.documents, this.db.embeddings, this.db.indexingJobs],
+      async () => {
+        await this.db.settings.put({
+          ...current,
+          embeddingModel: targetModelId,
+          updatedAt: now,
+        });
+
+        // Remove incompatible embeddings from prior models while preserving all documents, visits, chunks, and keyword index
+        await this.db.embeddings.filter((e) => e.model !== targetModelId).delete();
+
+        // Cancel pending/processing jobs from prior model runs
+        await this.db.indexingJobs
+          .filter((j) => j.status === 'queued' || j.status === 'processing')
+          .modify({ status: 'cancelled', updatedAt: now });
+
+        const docs = await this.db.documents.toArray();
+        let requeuedDocuments = 0;
+
+        for (const doc of docs) {
+          if (doc.chunkCount <= 0) continue;
+          const matchingEmbCount = await this.db.embeddings
+            .where('documentId')
+            .equals(doc.id)
+            .and((e) => e.model === targetModelId)
+            .count();
+
+          if (matchingEmbCount >= doc.chunkCount) {
+            await this.db.documents.update(doc.id, {
+              embeddedChunkCount: matchingEmbCount,
+              indexingStatus: 'fully_indexed',
+              updatedAt: now,
+            });
+          } else {
+            await this.db.documents.update(doc.id, {
+              embeddedChunkCount: matchingEmbCount,
+              indexingStatus: 'keyword_indexed',
+              updatedAt: now,
+            });
+            await this.db.indexingJobs.put({
+              id: `reembed_${doc.id}_${targetModelId.replace(/[^a-z0-9]/gi, '_').slice(0, 24)}`,
+              documentId: doc.id,
+              type: 'reembed_document',
+              status: 'queued',
+              attempts: 0,
+              maxAttempts: 4,
+              nextRunAt: now,
+              createdAt: now,
+              updatedAt: now,
+            });
+            requeuedDocuments++;
+          }
+        }
+
+        return { previousModelId, requeuedDocuments };
+      },
+    );
+  }
+
   async deleteDocumentCascade(documentId: string): Promise<boolean> {
     return this.db.transaction(
       'rw',

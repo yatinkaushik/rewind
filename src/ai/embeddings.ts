@@ -1,5 +1,9 @@
 import { env, pipeline, type FeatureExtractionPipeline } from '@huggingface/transformers';
-import { DEFAULT_EMBEDDING_MODEL, EMBEDDING_DIMENSIONS } from './constants';
+import {
+  DEFAULT_EMBEDDING_MODEL,
+  EMBEDDING_DIMENSIONS,
+  formatTextForEmbedding,
+} from './constants';
 import { normalizeVector } from '@/search/vector';
 import type { ModelStatus } from '@/types/domain';
 
@@ -79,6 +83,17 @@ export class LocalEmbeddingEngine {
     }
     if (this.initPromise && this.status.modelId === modelId) {
       return this.initPromise;
+    }
+
+    // Dispose previous pipeline cleanly when switching models to free WASM/WebGPU memory
+    if (this.extractor && this.status.modelId !== modelId) {
+      try {
+        await (this.extractor as unknown as { dispose?: () => Promise<void> }).dispose?.();
+      } catch {
+        // Ignore disposal errors
+      }
+      this.extractor = null;
+      this.initPromise = null;
     }
 
     this.initPromise = (async () => {
@@ -165,13 +180,18 @@ export class LocalEmbeddingEngine {
     }
   }
 
-  async embedTexts(texts: string[], modelId = DEFAULT_EMBEDDING_MODEL): Promise<Float32Array[]> {
+  async embedTexts(
+    texts: string[],
+    modelId = DEFAULT_EMBEDDING_MODEL,
+    role: 'query' | 'passage' = 'passage',
+  ): Promise<Float32Array[]> {
     if (texts.length === 0) return [];
     const pipe = await this.init(modelId);
     const vectors: Float32Array[] = [];
 
     for (const text of texts) {
-      const output = await pipe(text, { pooling: 'mean', normalize: true });
+      const formatted = formatTextForEmbedding(text, modelId, role);
+      const output = await pipe(formatted, { pooling: 'mean', normalize: true });
       const data = output.data as Float32Array | number[];
       vectors.push(normalizeVector(data));
     }

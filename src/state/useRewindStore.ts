@@ -73,6 +73,7 @@ interface RewindState {
   loadTimeline: (domain?: string, category?: PageCategory) => Promise<void>;
   deleteDocument: (documentId: string) => Promise<void>;
   warmupEmbeddings: () => Promise<void>;
+  switchEmbeddingModel: (modelId: string) => Promise<{ requeuedDocuments: number }>;
   askAi: (question: string, modeOverride?: AiProviderMode) => Promise<void>;
   selectConversation: (conversationId: string | null) => Promise<void>;
   deleteConversation: (conversationId: string) => Promise<void>;
@@ -313,6 +314,20 @@ export const useRewindStore = create<RewindState>((set, get) => ({
   warmupEmbeddings: async () => {
     const status = await sendRuntimeMessage<ModelStatus>({ type: 'WARMUP_EMBEDDINGS' });
     set({ modelStatus: status });
+  },
+
+  switchEmbeddingModel: async (modelId) => {
+    const res = await sendRuntimeMessage<{
+      settings: RewindSettings;
+      modelStatus: ModelStatus;
+      migration: { requeuedDocuments: number };
+    }>({
+      type: 'SWITCH_EMBEDDING_MODEL',
+      modelId,
+    });
+    set({ settings: res.settings, modelStatus: res.modelStatus });
+    await get().refreshStatsAndModel();
+    return res.migration;
   },
 
   askAi: async (question, modeOverride) => {

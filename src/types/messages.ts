@@ -47,6 +47,7 @@ export type RuntimeRequest =
   | { type: 'GET_STORAGE_STATS' }
   | { type: 'GET_MODEL_STATUS' }
   | { type: 'WARMUP_EMBEDDINGS' }
+  | { type: 'SWITCH_EMBEDDING_MODEL'; modelId: string }
   | { type: 'IMPORT_BROWSER_HISTORY'; daysBack?: number }
   | {
       type: 'ASK_AI';
@@ -59,7 +60,7 @@ export type RuntimeRequest =
   | { type: 'DELETE_CONVERSATION'; conversationId: string }
   | { type: 'TRIGGER_QUEUE_PROCESSING' }
   | { type: 'OFFSCREEN_INIT_EMBEDDER'; modelId: string }
-  | { type: 'OFFSCREEN_EMBED_TEXTS'; texts: string[]; modelId: string }
+  | { type: 'OFFSCREEN_EMBED_TEXTS'; texts: string[]; modelId: string; role?: 'query' | 'passage' }
   | { type: 'OFFSCREEN_MODEL_STATUS'; status: ModelStatus };
 
 export interface RuntimeResponse<T = unknown> {
@@ -88,6 +89,7 @@ const VALID_TYPES = new Set<string>([
   'GET_STORAGE_STATS',
   'GET_MODEL_STATUS',
   'WARMUP_EMBEDDINGS',
+  'SWITCH_EMBEDDING_MODEL',
   'IMPORT_BROWSER_HISTORY',
   'ASK_AI',
   'LIST_CONVERSATIONS',
@@ -308,9 +310,10 @@ export function validateRuntimeRequest(raw: unknown): RuntimeRequest | null {
       return { type: raw.type, conversationId: raw.conversationId.slice(0, 128) };
     }
 
-    case 'OFFSCREEN_INIT_EMBEDDER': {
+    case 'OFFSCREEN_INIT_EMBEDDER':
+    case 'SWITCH_EMBEDDING_MODEL': {
       if (typeof raw.modelId !== 'string' || raw.modelId.length === 0) return null;
-      return { type: 'OFFSCREEN_INIT_EMBEDDER', modelId: raw.modelId.slice(0, 200) };
+      return { type: raw.type, modelId: raw.modelId.slice(0, 200) };
     }
 
     case 'OFFSCREEN_EMBED_TEXTS': {
@@ -322,7 +325,8 @@ export function validateRuntimeRequest(raw: unknown): RuntimeRequest | null {
       ) {
         return null;
       }
-      return { type: 'OFFSCREEN_EMBED_TEXTS', texts: raw.texts, modelId: raw.modelId };
+      const role = raw.role === 'query' || raw.role === 'passage' ? raw.role : 'passage';
+      return { type: 'OFFSCREEN_EMBED_TEXTS', texts: raw.texts, modelId: raw.modelId, role };
     }
 
     case 'OFFSCREEN_MODEL_STATUS': {

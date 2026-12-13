@@ -97,6 +97,7 @@ export default defineBackground(() => {
   async function embedTextsViaOffscreen(
     texts: string[],
     modelId = DEFAULT_EMBEDDING_MODEL,
+    role: 'query' | 'passage' = 'passage',
   ): Promise<{ model: string; vectors: Float32Array[] }> {
     const ok = await ensureOffscreenDocument();
     if (!ok) {
@@ -107,6 +108,7 @@ export default defineBackground(() => {
       type: 'OFFSCREEN_EMBED_TEXTS',
       texts,
       modelId,
+      role,
     })) as RuntimeResponse<{ model: string; vectors: number[][] }> | undefined;
 
     if (!res?.ok || !res.data) {
@@ -258,6 +260,42 @@ export default defineBackground(() => {
             }
             void queue.processAvailableJobs(15);
             sendResponse({ ok: true, data: modelStatus } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'SWITCH_EMBEDDING_MODEL': {
+            const migration = await repo.migrateEmbeddingModel(req.modelId);
+            vectorCache.invalidate();
+            const hasOffscreen = await ensureOffscreenDocument();
+            if (hasOffscreen) {
+              const res = (await chrome.runtime.sendMessage({
+                type: 'OFFSCREEN_INIT_EMBEDDER',
+                modelId: req.modelId,
+              })) as RuntimeResponse<ModelStatus> | undefined;
+              if (res?.ok && res.data) {
+                modelStatus = res.data;
+              } else {
+                modelStatus = {
+                  state: 'fallback_keyword',
+                  modelId: req.modelId,
+                  backend: 'none',
+                  progress: 0,
+                  message: 'Semantic model unavailable; using keyword retrieval.',
+                  lastError: res?.error,
+                };
+              }
+            }
+            void queue.processAvailableJobs(20);
+            const updatedSettings = await repo.getSettings();
+            const effectiveKey = await resolveEffectiveGeminiKey(updatedSettings);
+            sendResponse({
+              ok: true,
+              data: {
+                settings: sanitizeSettingsForUi(updatedSettings, Boolean(effectiveKey)),
+                modelStatus,
+                migration,
+              },
+            } satisfies RuntimeResponse);
             return;
           }
 
@@ -441,12 +479,13 @@ export default defineBackground(() => {
               explicitFilters: req.filters,
               limit: req.limit ?? 20,
               vectorCache,
+              modelId: settings.embeddingModel,
               embedQuery: async (query) => {
                 // Only attempt semantic query embedding if embeddings exist or model is ready
                 const embeddingCount = await db.embeddings.count();
                 if (embeddingCount === 0 && modelStatus.state !== 'ready') return null;
                 try {
-                  const res = await embedTextsViaOffscreen([query], settings.embeddingModel);
+                  const res = await embedTextsViaOffscreen([query], settings.embeddingModel, 'query');
                   return res.vectors[0] ?? null;
                 } catch {
                   return null;
@@ -575,11 +614,12 @@ export default defineBackground(() => {
             const searchRes = await executeHybridSearch(db, retrievalQuery, {
               limit: 6,
               vectorCache,
+              modelId: settings.embeddingModel,
               embedQuery: async (query) => {
                 const embeddingCount = await db.embeddings.count();
                 if (embeddingCount === 0 && modelStatus.state !== 'ready') return null;
                 try {
-                  const res = await embedTextsViaOffscreen([query], settings.embeddingModel);
+                  const res = await embedTextsViaOffscreen([query], settings.embeddingModel, 'query');
                   return res.vectors[0] ?? null;
                 } catch {
                   return null;

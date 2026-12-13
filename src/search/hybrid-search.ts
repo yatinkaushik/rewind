@@ -15,6 +15,7 @@ export interface HybridSearchOptions {
   limit?: number;
   embedQuery?: QueryEmbedderFn;
   vectorCache?: VectorIndexCache;
+  modelId?: string;
   now?: number;
 }
 
@@ -144,6 +145,7 @@ export async function executeHybridSearch(
       candidateDocIds: filterSet,
       cache: options.vectorCache,
       minScore: 0.22,
+      modelId: options.modelId,
     });
     usedSemantic = semanticHits.length > 0;
   }

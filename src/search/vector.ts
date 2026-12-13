@@ -9,6 +9,7 @@ export interface VectorSearchHit {
 export interface CachedVectorEntry {
   chunkId: string;
   documentId: string;
+  model: string;
   vector: Float32Array;
 }
 
@@ -75,6 +76,7 @@ export class VectorIndexCache {
       loaded.push({
         chunkId: row.chunkId,
         documentId: row.documentId,
+        model: row.model,
         vector: vec,
       });
     }
@@ -91,6 +93,7 @@ export async function searchSemanticVectors(
     candidateDocIds?: Set<string>;
     cache?: VectorIndexCache;
     minScore?: number;
+    modelId?: string;
   } = {},
 ): Promise<VectorSearchHit[]> {
   const normalizedQuery = normalizeVector(queryVector);
@@ -101,6 +104,7 @@ export async function searchSemanticVectors(
     : (await db.embeddings.toArray()).map((row) => ({
         chunkId: row.chunkId,
         documentId: row.documentId,
+        model: row.model,
         vector: new Float32Array(row.vector),
       }));
 
@@ -108,6 +112,9 @@ export async function searchSemanticVectors(
   const bestByDoc = new Map<string, VectorSearchHit>();
 
   for (const entry of entries) {
+    if (options.modelId && entry.model !== options.modelId) {
+      continue; // Never compare embeddings produced by incompatible models
+    }
     if (options.candidateDocIds && !options.candidateDocIds.has(entry.documentId)) {
       continue;
     }

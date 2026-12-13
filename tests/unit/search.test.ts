@@ -1,4 +1,9 @@
 import { describe, expect, it } from 'vitest';
+import {
+  DEFAULT_EMBEDDING_MODEL,
+  formatTextForEmbedding,
+  MULTILINGUAL_EMBEDDING_MODEL,
+} from '@/ai/constants';
 import { synthesizeExtractiveAnswer } from '@/ai/extractive-qa';
 import { buildGroundedContextBlock, sanitizeUntrustedContextText } from '@/ai/prompt-guard';
 import { parseNaturalLanguageQuery } from '@/search/query-parser';
@@ -148,5 +153,17 @@ describe('Runtime Message Validation & Extractive QA', () => {
     });
     expect(noEvidence.insufficientEvidence).toBe(true);
     expect(noEvidence.citations).toHaveLength(0);
+  });
+
+  it('applies query/passage prefixes only for models requiring prefixes and validates SWITCH_EMBEDDING_MODEL', () => {
+    expect(formatTextForEmbedding('hello world', DEFAULT_EMBEDDING_MODEL, 'query')).toBe('hello world');
+    expect(formatTextForEmbedding('hello world', DEFAULT_EMBEDDING_MODEL, 'passage')).toBe('hello world');
+    expect(formatTextForEmbedding('saste room', MULTILINGUAL_EMBEDDING_MODEL, 'query')).toBe('query: saste room');
+    expect(formatTextForEmbedding('rental flat', MULTILINGUAL_EMBEDDING_MODEL, 'passage')).toBe('passage: rental flat');
+
+    expect(validateRuntimeRequest({ type: 'SWITCH_EMBEDDING_MODEL', modelId: '' })).toBeNull();
+    expect(
+      validateRuntimeRequest({ type: 'SWITCH_EMBEDDING_MODEL', modelId: MULTILINGUAL_EMBEDDING_MODEL }),
+    ).toEqual({ type: 'SWITCH_EMBEDDING_MODEL', modelId: MULTILINGUAL_EMBEDDING_MODEL });
   });
 });

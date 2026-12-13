@@ -40,7 +40,11 @@ chrome.runtime.onMessage.addListener((raw, sender, sendResponse) => {
       }
 
       if (req.type === 'OFFSCREEN_EMBED_TEXTS') {
-        const vectors = await engine.embedTexts(req.texts, req.modelId || DEFAULT_EMBEDDING_MODEL);
+        const vectors = await engine.embedTexts(
+          req.texts,
+          req.modelId || DEFAULT_EMBEDDING_MODEL,
+          req.role ?? 'passage',
+        );
         // Serialize Float32Arrays to plain number[][] for Chrome runtime JSON messaging
         const serialized = vectors.map((v) => Array.from(v));
         sendResponse({
