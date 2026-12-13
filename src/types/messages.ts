@@ -71,6 +71,7 @@ export type RuntimeRequest =
   | { type: 'SYNC_AUTO_COLLECTIONS' }
   | { type: 'GET_SESSIONS'; query?: string; limit?: number }
   | { type: 'GET_RELATED_MEMORIES'; documentId: string; limit?: number }
+  | { type: 'GET_DOCUMENT_VERSIONS'; documentId: string }
   | { type: 'TRIGGER_QUEUE_PROCESSING' }
   | { type: 'OFFSCREEN_INIT_EMBEDDER'; modelId: string }
   | { type: 'OFFSCREEN_EMBED_TEXTS'; texts: string[]; modelId: string; role?: 'query' | 'passage' }
@@ -136,6 +137,7 @@ const VALID_TYPES = new Set<string>([
   'SYNC_AUTO_COLLECTIONS',
   'GET_SESSIONS',
   'GET_RELATED_MEMORIES',
+  'GET_DOCUMENT_VERSIONS',
   'TRIGGER_QUEUE_PROCESSING',
   'OFFSCREEN_INIT_EMBEDDER',
   'OFFSCREEN_EMBED_TEXTS',
@@ -519,6 +521,11 @@ export function validateRuntimeRequest(raw: unknown): RuntimeRequest | null {
         documentId: raw.documentId.slice(0, 128),
         limit,
       };
+    }
+
+    case 'GET_DOCUMENT_VERSIONS': {
+      if (typeof raw.documentId !== 'string' || raw.documentId.length === 0) return null;
+      return { type: 'GET_DOCUMENT_VERSIONS', documentId: raw.documentId.slice(0, 128) };
     }
 
     case 'OFFSCREEN_INIT_EMBEDDER':

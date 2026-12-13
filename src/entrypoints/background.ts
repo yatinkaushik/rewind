@@ -891,6 +891,12 @@ export default defineBackground(() => {
             sendResponse({ ok: true, data: related } satisfies RuntimeResponse);
             return;
           }
+
+          case 'GET_DOCUMENT_VERSIONS': {
+            const history = await repo.getDocumentVersions(req.documentId);
+            sendResponse({ ok: true, data: history } satisfies RuntimeResponse);
+            return;
+          }
         }
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);

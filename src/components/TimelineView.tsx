@@ -1,9 +1,10 @@
 import React, { useEffect, useState } from 'react';
-import { ChevronDown, ChevronRight, Clock, ExternalLink, Layers, Loader2, RefreshCw, Trash2 } from 'lucide-react';
+import { ChevronDown, ChevronRight, Clock, ExternalLink, History, Layers, Loader2, RefreshCw, Trash2 } from 'lucide-react';
+import type { TextVersionDiff } from '@/capture/version-diff';
 import { cn } from '@/lib/cn';
 import { isSafeHttpUrl } from '@/lib/url-guard';
 import { useRewindStore } from '@/state/useRewindStore';
-import type { DocumentRecord, PageCategory } from '@/types/domain';
+import type { DocumentRecord, DocumentVersionRecord, PageCategory } from '@/types/domain';
 
 function formatDayGroup(ts: number): string {
   const d = new Date(ts);
@@ -25,6 +26,7 @@ export const TimelineView: React.FC = () => {
     loadTimeline,
     loadSessions,
     deleteDocument,
+    getDocumentVersions,
   } = useRewindStore();
 
   const [viewMode, setViewMode] = useState<'visits' | 'sessions'>('visits');
@@ -34,6 +36,20 @@ export const TimelineView: React.FC = () => {
   const [expandedSessionId, setExpandedSessionId] = useState<string | null>(null);
   const [selectedUrls, setSelectedUrls] = useState<Record<string, boolean>>({});
   const [confirmReopenSessionId, setConfirmReopenSessionId] = useState<string | null>(null);
+  const [expandedVersionDocId, setExpandedVersionDocId] = useState<string | null>(null);
+  const [versionsByDoc, setVersionsByDoc] = useState<
+    Record<string, Array<DocumentVersionRecord & { diffFromPreviousOrCurrent: TextVersionDiff }>>
+  >({});
+
+  const toggleVersions = async (docId: string) => {
+    if (expandedVersionDocId === docId) {
+      setExpandedVersionDocId(null);
+      return;
+    }
+    setExpandedVersionDocId(docId);
+    const loaded = await getDocumentVersions(docId);
+    setVersionsByDoc((prev) => ({ ...prev, [docId]: loaded }));
+  };
 
   useEffect(() => {
     if (viewMode === 'visits') {
@@ -200,49 +216,95 @@ export const TimelineView: React.FC = () => {
                   {group.items.map((doc) => (
                     <div
                       key={doc.id}
-                      className="rounded-lg border border-[var(--rw-border)] bg-[var(--rw-surface)] p-2.5 flex items-start justify-between gap-2"
+                      className="rounded-lg border border-[var(--rw-border)] bg-[var(--rw-surface)] p-2.5 space-y-2"
                     >
-                      <button
-                        type="button"
-                        onClick={() => openUrl(doc.url)}
-                        className="text-left flex-1 min-w-0 cursor-pointer"
-                      >
-                        <p className="text-xs font-medium text-[var(--rw-text)] truncate hover:underline">
-                          {doc.title}
-                        </p>
-                        <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-[var(--rw-text-muted)]">
-                          <span className="truncate">{doc.domain}</span>
-                          <span>•</span>
-                          <span>
-                            {new Date(doc.lastVisitedAt).toLocaleTimeString([], {
-                              hour: '2-digit',
-                              minute: '2-digit',
-                            })}
-                          </span>
-                          <span>•</span>
-                          <span className="capitalize">{doc.category}</span>
-                        </div>
-                      </button>
-                      <div className="flex items-center gap-1 shrink-0">
-                        {isSafeHttpUrl(doc.url) && (
-                          <button
-                            type="button"
-                            onClick={() => openUrl(doc.url)}
-                            aria-label={`Open ${doc.title}`}
-                            className="p-1.5 rounded text-[var(--rw-text-muted)] hover:text-[var(--rw-text)] hover:bg-[var(--rw-surface-muted)] cursor-pointer"
-                          >
-                            <ExternalLink className="w-3.5 h-3.5" />
-                          </button>
-                        )}
+                      <div className="flex items-start justify-between gap-2">
                         <button
                           type="button"
-                          onClick={() => void deleteDocument(doc.id)}
-                          aria-label={`Delete ${doc.title}`}
-                          className="p-1.5 rounded text-[var(--rw-text-muted)] hover:text-red-600 hover:bg-[var(--rw-surface-muted)] cursor-pointer"
+                          onClick={() => openUrl(doc.url)}
+                          className="text-left flex-1 min-w-0 cursor-pointer"
                         >
-                          <Trash2 className="w-3.5 h-3.5" />
+                          <p className="text-xs font-medium text-[var(--rw-text)] truncate hover:underline">
+                            {doc.title}
+                          </p>
+                          <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-[var(--rw-text-muted)]">
+                            <span className="truncate">{doc.domain}</span>
+                            <span>•</span>
+                            <span>
+                              {new Date(doc.lastVisitedAt).toLocaleTimeString([], {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                              })}
+                            </span>
+                            <span>•</span>
+                            <span className="capitalize">{doc.category}</span>
+                          </div>
                         </button>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {doc.visitCount > 1 && doc.source === 'captured' && (
+                            <button
+                              type="button"
+                              onClick={() => void toggleVersions(doc.id)}
+                              title="View captured page changes"
+                              aria-label={`Versions for ${doc.title}`}
+                              className="p-1.5 rounded text-[var(--rw-text-muted)] hover:text-[var(--rw-text)] hover:bg-[var(--rw-surface-muted)] cursor-pointer"
+                            >
+                              <History className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          {isSafeHttpUrl(doc.url) && (
+                            <button
+                              type="button"
+                              onClick={() => openUrl(doc.url)}
+                              aria-label={`Open ${doc.title}`}
+                              className="p-1.5 rounded text-[var(--rw-text-muted)] hover:text-[var(--rw-text)] hover:bg-[var(--rw-surface-muted)] cursor-pointer"
+                            >
+                              <ExternalLink className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => void deleteDocument(doc.id)}
+                            aria-label={`Delete ${doc.title}`}
+                            className="p-1.5 rounded text-[var(--rw-text-muted)] hover:text-red-600 hover:bg-[var(--rw-surface-muted)] cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </div>
+
+                      {expandedVersionDocId === doc.id && (
+                        <div className="pt-2 border-t border-[var(--rw-border)] space-y-2 text-[11px]">
+                          {(versionsByDoc[doc.id]?.length ?? 0) === 0 ? (
+                            <p className="text-[var(--rw-text-muted)]">
+                              No content changes detected across visits.
+                            </p>
+                          ) : (
+                            versionsByDoc[doc.id]!.map((ver) => (
+                              <div key={ver.id} className="space-y-1">
+                                <p className="font-medium text-[var(--rw-text)]">
+                                  Previous snapshot ({new Date(ver.capturedAt).toLocaleString([], {
+                                    month: 'short',
+                                    day: 'numeric',
+                                    hour: '2-digit',
+                                    minute: '2-digit',
+                                  })})
+                                </p>
+                                {ver.diffFromPreviousOrCurrent.added.slice(0, 4).map((line, i) => (
+                                  <p key={`a-${i}`} className="text-emerald-700 dark:text-emerald-300 line-clamp-2">
+                                    + {line}
+                                  </p>
+                                ))}
+                                {ver.diffFromPreviousOrCurrent.removed.slice(0, 4).map((line, i) => (
+                                  <p key={`r-${i}`} className="text-red-700 dark:text-red-300 line-clamp-2">
+                                    - {line}
+                                  </p>
+                                ))}
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>

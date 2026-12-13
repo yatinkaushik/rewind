@@ -362,7 +362,7 @@ export const SettingsView: React.FC = () => {
           Initialize / Warm Up Local Embedding Model
         </button>
 
-        <div className="grid grid-cols-2 gap-2">
+        <div className="grid grid-cols-3 gap-2">
           <label className="space-y-1">
             <span className="text-[11px] text-[var(--rw-text-muted)]">Retention (days)</span>
             <input
@@ -388,6 +388,21 @@ export const SettingsView: React.FC = () => {
               onChange={(e) =>
                 void updateSettings({
                   storageBudgetMb: Math.max(50, Math.min(5000, Number(e.target.value) || 500)),
+                })
+              }
+              className="w-full px-2 py-1.5 rounded border border-[var(--rw-border)] bg-[var(--rw-bg)]"
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="text-[11px] text-[var(--rw-text-muted)]">Page Versions</span>
+            <input
+              type="number"
+              min={0}
+              max={20}
+              value={settings.maxVersionsPerDoc ?? 5}
+              onChange={(e) =>
+                void updateSettings({
+                  maxVersionsPerDoc: Math.max(0, Math.min(20, Number(e.target.value) || 0)),
                 })
               }
               className="w-full px-2 py-1.5 rounded border border-[var(--rw-border)] bg-[var(--rw-bg)]"

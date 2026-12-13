@@ -8,6 +8,7 @@ import type {
   CollectionRecord,
   ConversationRecord,
   DocumentRecord,
+  DocumentVersionRecord,
   EmbeddingRecord,
   GraphEdgeRecord,
   IndexingJobRecord,
@@ -17,7 +18,7 @@ import type {
   VisitRecord,
 } from '@/types/domain';
 
-export const CURRENT_SCHEMA_VERSION = 4;
+export const CURRENT_SCHEMA_VERSION = 5;
 
 export const DEFAULT_SETTINGS: RewindSettings = {
   id: 'singleton',
@@ -35,6 +36,7 @@ export const DEFAULT_SETTINGS: RewindSettings = {
   geminiModel: 'gemini-2.5-flash',
   embeddingModel: 'Xenova/all-MiniLM-L6-v2',
   autoCollectionsEnabled: true,
+  maxVersionsPerDoc: 5,
   perSiteDisabledDomains: [],
   updatedAt: 0,
 };
@@ -50,6 +52,7 @@ export class RewindDatabase extends Dexie {
   collections!: Table<CollectionRecord, string>;
   collectionItems!: Table<CollectionItemRecord, [string, string]>;
   graphEdges!: Table<GraphEdgeRecord, string>;
+  documentVersions!: Table<DocumentVersionRecord, string>;
   blockedDomains!: Table<BlockedDomainRecord, string>;
   conversations!: Table<ConversationRecord, string>;
   messages!: Table<ChatMessageRecord, string>;
@@ -112,6 +115,22 @@ export class RewindDatabase extends Dexie {
     this.version(4).stores({
       graphEdges: 'id, sourceDocId, targetDocId, weight, updatedAt',
     });
+
+    // v5: adds meaningful page version history snapshots
+    this.version(5)
+      .stores({
+        documentVersions: 'id, documentId, contentHash, capturedAt, [documentId+capturedAt]',
+      })
+      .upgrade(async (tx) => {
+        await tx
+          .table('settings')
+          .toCollection()
+          .modify((s: Partial<RewindSettings>) => {
+            if (s.maxVersionsPerDoc === undefined) {
+              s.maxVersionsPerDoc = 5;
+            }
+          });
+      });
   }
 }
 

@@ -1,4 +1,5 @@
 import { create } from 'zustand';
+import type { TextVersionDiff } from '@/capture/version-diff';
 import { applyThemePreference } from '@/lib/browser-compat';
 import { sendRuntimeMessage } from '@/lib/messaging';
 import type {
@@ -8,6 +9,7 @@ import type {
   CollectionRecord,
   ConversationRecord,
   DocumentRecord,
+  DocumentVersionRecord,
   ModelStatus,
   PageCategory,
   RelatedMemoryItem,
@@ -103,6 +105,9 @@ interface RewindState {
   syncAutoCollections: () => Promise<number>;
   loadSessions: (query?: string) => Promise<void>;
   getRelatedMemories: (documentId: string, limit?: number) => Promise<RelatedMemoryItem[]>;
+  getDocumentVersions: (
+    documentId: string,
+  ) => Promise<Array<DocumentVersionRecord & { diffFromPreviousOrCurrent: TextVersionDiff }>>;
   importHistory: (daysBack?: number) => Promise<{ imported: number; skippedExisting: number }>;
   indexPdfPayload: (payload: IndexPdfPayload) => Promise<{ documentId: string; chunkCount: number }>;
   exportData: (opts?: { includeEmbeddings?: boolean; includeConversations?: boolean }) => Promise<Record<string, unknown>>;
@@ -535,6 +540,16 @@ export const useRewindStore = create<RewindState>((set, get) => ({
       documentId,
       limit,
     });
+  },
+
+  getDocumentVersions: async (documentId) => {
+    const res = await sendRuntimeMessage<{
+      versions: Array<DocumentVersionRecord & { diffFromPreviousOrCurrent: TextVersionDiff }>;
+    }>({
+      type: 'GET_DOCUMENT_VERSIONS',
+      documentId,
+    });
+    return res.versions;
   },
 
   importHistory: async (daysBack = 30) => {

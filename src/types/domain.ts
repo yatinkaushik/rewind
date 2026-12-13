@@ -152,6 +152,17 @@ export interface RelatedMemoryItem {
   similarity?: number;
 }
 
+export interface DocumentVersionRecord {
+  id: string;
+  documentId: string;
+  title: string;
+  description: string;
+  text: string;
+  contentHash: string;
+  charCount: number;
+  capturedAt: number;
+}
+
 export interface BlockedDomainRecord {
   domain: string; // normalized lowercase hostname or rule
   reason: 'user' | 'default_sensitive';
@@ -207,6 +218,7 @@ export interface RewindSettings {
   geminiModel: string;
   embeddingModel: string;
   autoCollectionsEnabled: boolean;
+  maxVersionsPerDoc?: number;
   perSiteDisabledDomains: string[];
   updatedAt: number;
 }

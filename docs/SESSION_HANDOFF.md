@@ -9,9 +9,9 @@
 
 | Priority | Scope | Status | Verification |
 | :--- | :--- | :--- | :--- |
-| S4 P1 | Advanced conversational memory (follow-up/ordinal/`other` reference resolution, bounded history `8`, deduped sources, rename/delete UI, citation deletion integrity) | Completed & verified | `typecheck`, `vitest` (46/46 incl. `conversational-ai.test.ts`), `build` passed |
-| S4 P2 | Related memories & incremental local knowledge graph | Pending | — |
-| S4 P3 | Page version tracking & diff viewer (`maxVersionsPerDoc`, storage budget, backup compat) | Pending | — |
+| S4 P1 | Advanced conversational memory (follow-up/ordinal/`other` reference resolution, bounded history `8`, deduped sources, rename/delete UI, citation deletion integrity) | Completed & committed (`0bb265f`) | `typecheck`, `vitest` (46/46 incl. `conversational-ai.test.ts`), `build` passed |
+| S4 P2 | Related memories & incremental local knowledge graph (`schema v4` `graphEdges`, entity/vector/collection/session edges, `<=8` per doc & `<=12k` total, Search UI drawer) | Completed & committed (`2b07ec6`) | `typecheck`, `vitest` (47/47 incl. `knowledge-graph.test.ts`), `build` passed |
+| S4 P3 | Page version tracking & diff viewer (`schema v5` `documentVersions`, revisit hash-change capture, `computeTextDiff`, `maxVersionsPerDoc`, budget stats, cascade delete, backup compat) | Completed & verified | `typecheck`, `vitest` (49/49 incl. `versions.test.ts`), `build` passed |
 | S4 P4 | Large-scale performance evaluation (10k / 25k / 50k synthetic docs) | Pending | — |
 | S4 P5 | Scanned PDF OCR evaluation / triage | Pending | — |
 | S4 P6 | Encryption architecture (`docs/ENCRYPTED_VAULT_DESIGN.md`) | Pending | — |

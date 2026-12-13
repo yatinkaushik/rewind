@@ -1,4 +1,5 @@
 import { chunkDocumentText, chunkPdfPages } from '@/capture/chunker';
+import { computeTextDiff, type TextVersionDiff } from '@/capture/version-diff';
 import { computeContentHash, computeDocumentId } from '@/capture/hash';
 import { classifyPageCategory } from '@/capture/categorizer';
 import { normalizeDomainRule } from '@/privacy/sensitive-rules';
@@ -11,6 +12,7 @@ import type {
   CollectionRecord,
   ConversationRecord,
   DocumentRecord,
+  DocumentVersionRecord,
   EmbeddingRecord,
   IndexingJobRecord,
   KeywordIndexEntry,
@@ -159,9 +161,13 @@ export class RewindRepository {
         this.db.embeddings,
         this.db.keywordIndex,
         this.db.indexingJobs,
+        this.db.documentVersions,
+        this.db.settings,
       ],
       async () => {
         const existing = await this.db.documents.get(documentId);
+        const settingsRow = await this.db.settings.get('singleton');
+        const maxVersions = Math.max(0, Math.min(20, settingsRow?.maxVersionsPerDoc ?? 5));
 
         const visit: VisitRecord = {
           documentId,
@@ -189,6 +195,38 @@ export class RewindRepository {
             deduplicatedContent: true,
             chunkCount: existing.chunkCount,
           };
+        }
+
+        // Preserve previous meaningful version snapshot ONLY when contentHash changed on revisit
+        if (
+          existing &&
+          existing.source === 'captured' &&
+          existing.contentHash !== contentHash &&
+          existing.text.trim().length > 0 &&
+          maxVersions > 0
+        ) {
+          const snapshot: DocumentVersionRecord = {
+            id: `ver_${documentId}_${existing.lastVisitedAt}_${existing.contentHash.slice(0, 8)}`,
+            documentId,
+            title: existing.title,
+            description: existing.description,
+            text: existing.text,
+            contentHash: existing.contentHash,
+            charCount: existing.charCount,
+            capturedAt: existing.lastVisitedAt,
+          };
+          await this.db.documentVersions.put(snapshot);
+
+          const storedVersions = await this.db.documentVersions
+            .where('documentId')
+            .equals(documentId)
+            .sortBy('capturedAt');
+          if (storedVersions.length > maxVersions) {
+            const excessIds = storedVersions
+              .slice(0, storedVersions.length - maxVersions)
+              .map((v) => v.id);
+            await this.db.documentVersions.bulkDelete(excessIds);
+          }
         }
 
         // Content is new, updated, or upgrading from history_import metadata_only
@@ -631,6 +669,7 @@ export class RewindRepository {
         this.db.collections,
         this.db.collectionItems,
         this.db.graphEdges,
+        this.db.documentVersions,
       ],
       async () => {
         const existing = await this.db.documents.get(documentId);
@@ -644,6 +683,7 @@ export class RewindRepository {
         await this.db.indexingJobs.where('documentId').equals(documentId).delete();
         await this.db.graphEdges.where('sourceDocId').equals(documentId).delete();
         await this.db.graphEdges.where('targetDocId').equals(documentId).delete();
+        await this.db.documentVersions.where('documentId').equals(documentId).delete();
 
         const links = await this.db.collectionItems.where('documentId').equals(documentId).toArray();
         if (links.length > 0) {
@@ -713,6 +753,7 @@ export class RewindRepository {
         this.db.collections,
         this.db.collectionItems,
         this.db.graphEdges,
+        this.db.documentVersions,
         this.db.blockedDomains,
         this.db.settings,
       ],
@@ -729,6 +770,7 @@ export class RewindRepository {
           this.db.collections.clear(),
           this.db.collectionItems.clear(),
           this.db.graphEdges.clear(),
+          this.db.documentVersions.clear(),
         ]);
         if (resetSettings) {
           await this.db.blockedDomains.clear();
@@ -805,11 +847,15 @@ export class RewindRepository {
     }
 
     if (estimatedBytes === 0) {
-      const docs = await this.db.documents.toArray();
+      const [docs, versions] = await Promise.all([
+        this.db.documents.toArray(),
+        this.db.documentVersions.toArray(),
+      ]);
       const textBytes = docs.reduce((sum, d) => sum + d.charCount * 2 + d.title.length * 2 + 512, 0);
+      const versionBytes = versions.reduce((sum, v) => sum + v.charCount * 2 + 256, 0);
       const vectorBytes = embeddingCount * 384 * 4;
       const chunkBytes = chunkCount * 700;
-      estimatedBytes = textBytes + vectorBytes + chunkBytes;
+      estimatedBytes = textBytes + versionBytes + vectorBytes + chunkBytes;
     }
 
     return {
@@ -905,6 +951,27 @@ export class RewindRepository {
     };
     await this.db.conversations.put(updated);
     return updated;
+  }
+
+  async getDocumentVersions(documentId: string): Promise<{
+    versions: Array<DocumentVersionRecord & { diffFromPreviousOrCurrent: TextVersionDiff }>;
+  }> {
+    const [current, stored] = await Promise.all([
+      this.db.documents.get(documentId),
+      this.db.documentVersions.where('documentId').equals(documentId).sortBy('capturedAt'),
+    ]);
+    if (!current || stored.length === 0) {
+      return { versions: [] };
+    }
+    const orderedNewestFirst = [...stored].reverse();
+    const enriched = orderedNewestFirst.map((ver, idx) => {
+      const newerText = idx === 0 ? current.text : orderedNewestFirst[idx - 1]!.text;
+      return {
+        ...ver,
+        diffFromPreviousOrCurrent: computeTextDiff(ver.text, newerText),
+      };
+    });
+    return { versions: enriched };
   }
 
   /**

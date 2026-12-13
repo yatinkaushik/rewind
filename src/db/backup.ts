@@ -13,6 +13,7 @@ import type {
   CollectionRecord,
   ConversationRecord,
   DocumentRecord,
+  DocumentVersionRecord,
   EmbeddingRecord,
   KeywordIndexEntry,
   PageCategory,
@@ -60,6 +61,7 @@ export interface PortableBackupPayload {
   visits: VisitRecord[];
   collections: Array<Omit<CollectionRecord, 'centroidVector'>>;
   collectionItems: CollectionItemRecord[];
+  documentVersions?: DocumentVersionRecord[];
   conversations?: ConversationRecord[];
   messages?: ChatMessageRecord[];
   embeddings?: SerializedEmbeddingEntry[];
@@ -153,7 +155,7 @@ export async function createPortableBackup(
   db: RewindDatabase,
   options: ExportBackupOptions = { includeEmbeddings: false, includeConversations: true },
 ): Promise<PortableBackupPayload> {
-  const [settingsRow, blockedDomains, documents, visits, collections, collectionItems] =
+  const [settingsRow, blockedDomains, documents, visits, collections, collectionItems, documentVersions] =
     await Promise.all([
       db.settings.get('singleton'),
       db.blockedDomains.toArray(),
@@ -161,6 +163,7 @@ export async function createPortableBackup(
       db.visits.toArray(),
       db.collections.toArray(),
       db.collectionItems.toArray(),
+      db.documentVersions.toArray(),
     ]);
 
   const settings = settingsRow ?? { ...DEFAULT_SETTINGS, updatedAt: Date.now() };
@@ -170,7 +173,7 @@ export async function createPortableBackup(
   const payload: PortableBackupPayload = {
     format: BACKUP_FORMAT,
     backupVersion: BACKUP_VERSION,
-    schemaVersion: 3,
+    schemaVersion: 5,
     exportedAt: new Date().toISOString(),
     includesEmbeddings: options.includeEmbeddings,
     includesConversations: options.includeConversations,
@@ -189,6 +192,7 @@ export async function createPortableBackup(
     visits,
     collections: collections.map(({ centroidVector: _droppedBuf, ...rest }) => rest),
     collectionItems,
+    documentVersions,
   };
 
   if (options.includeConversations) {
@@ -556,6 +560,35 @@ export function parseAndPreviewBackup(rawJsonText: string): BackupPreviewSummary
     });
   }
 
+  const rawDocVersions = Array.isArray(obj.documentVersions) ? obj.documentVersions : [];
+  const safeDocVersions: DocumentVersionRecord[] = [];
+  for (const dv of rawDocVersions.slice(0, 50_000)) {
+    if (!dv || typeof dv !== 'object') continue;
+    const item = dv as Record<string, unknown>;
+    if (
+      typeof item.id !== 'string' ||
+      typeof item.documentId !== 'string' ||
+      !allowedDocIds.has(item.documentId) ||
+      typeof item.text !== 'string'
+    ) {
+      continue;
+    }
+    const text = item.text.slice(0, 250_000);
+    safeDocVersions.push({
+      id: item.id.slice(0, 128),
+      documentId: item.documentId,
+      title: typeof item.title === 'string' ? item.title.slice(0, 500) : '',
+      description: typeof item.description === 'string' ? item.description.slice(0, 2000) : '',
+      text,
+      contentHash: typeof item.contentHash === 'string' ? item.contentHash.slice(0, 128) : '',
+      charCount: typeof item.charCount === 'number' ? item.charCount : text.length,
+      capturedAt:
+        typeof item.capturedAt === 'number' && Number.isFinite(item.capturedAt)
+          ? item.capturedAt
+          : Date.now(),
+    });
+  }
+
   const modelMeta =
     obj.modelMetadata && typeof obj.modelMetadata === 'object'
       ? (obj.modelMetadata as Record<string, unknown>)
@@ -593,6 +626,7 @@ export function parseAndPreviewBackup(rawJsonText: string): BackupPreviewSummary
     visits: safeVisits,
     collections: safeCollections,
     collectionItems: safeColItems,
+    documentVersions: safeDocVersions,
     conversations: safeConvs,
     messages: safeMsgs,
     embeddings: safeEmbs,
@@ -793,6 +827,10 @@ export async function restorePortableBackup(
     if (payload.collectionItems.length > 0) {
       await db.collectionItems.bulkPut(payload.collectionItems);
     }
+  }
+
+  if (payload.documentVersions?.length) {
+    await db.documentVersions.bulkPut(payload.documentVersions);
   }
 
   if (options.includeConversations && payload.conversations?.length) {
