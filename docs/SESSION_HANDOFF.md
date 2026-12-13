@@ -14,7 +14,7 @@
 | S3 Phase 2 | Intelligent search ranking & Hinglish/local-TZ date parsing (`exactPhrases`, entity hints, `softTimeWindow`, query-coverage RRF, calibrated confidence floors, `matchReasons` UI tags) | Completed & verified | `typecheck`, `vitest` (35/35), `build` passed; Chromium eval: EN-25 R@1 `92% -> 96%` (MRR `0.980`), E5 Multilingual nDCG@5 `0.885 -> 0.892`, Held-out R@5 `100%` |
 | S3 Phase 3 | PDF memory support (`pdfjs-dist` local legacy worker, local `.pdf` upload + cookieless public HTTP/S PDF fetch, page citations, scanned-PDF & password guards, cascading delete) | Completed & verified | `typecheck`, `vitest` (37/37 incl. `pdf.test.ts`), `build` (`29.84 MB`), `pnpm audit --prod` (`0` vulns) |
 | S3 Phase 4 | Browser omnibox (`rw`) integration (debounced keyword suggestions, XML escaping, stale-sequence cancellation, safe HTTP URL guard, `?q=` sidepanel fallback) | Completed & verified | `typecheck`, `vitest` (39/39 incl. `omnibox.test.ts`), `build` passed; native address bar needs manual smoke test |
-| S3 Phase 5 | Smart collections & automatic topic clustering | Pending | — |
+| S3 Phase 5 | Smart collections & incremental topic clustering (`schema v3` `collections`/`collectionItems`, incremental centroid updates, model-isolated clustering, merge/rename/search-inside UI) | Completed & verified | `typecheck`, `vitest` (41/41 incl. `collections.test.ts`), `build` passed |
 | S3 Phase 6 | Versioned portable backup & restore | Pending | — |
 | S3 Phase 7 | Browsing session reconstruction | Pending | — |
 | S3 Phase 8–14 | UI polish, optional P2 triage, docs, `v0.3.0` regression & packaging | Pending | — |

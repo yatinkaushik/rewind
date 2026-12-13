@@ -112,6 +112,26 @@ export interface CategoryRecord {
   updatedAt: number;
 }
 
+export interface CollectionRecord {
+  id: string;
+  name: string;
+  kind: 'manual' | 'auto';
+  centroidVector?: ArrayBuffer;
+  centroidModel?: string;
+  keywords: string[];
+  documentCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CollectionItemRecord {
+  collectionId: string;
+  documentId: string;
+  assignmentSource: 'manual' | 'auto';
+  score?: number;
+  addedAt: number;
+}
+
 export interface BlockedDomainRecord {
   domain: string; // normalized lowercase hostname or rule
   reason: 'user' | 'default_sensitive';
@@ -166,6 +186,7 @@ export interface RewindSettings {
   hasGeminiApiKey?: boolean; // Derived status flag for UI without exposing key unnecessarily
   geminiModel: string;
   embeddingModel: string;
+  autoCollectionsEnabled: boolean;
   perSiteDisabledDomains: string[];
   updatedAt: number;
 }
@@ -190,6 +211,7 @@ export interface SearchFilters {
   dateTo?: number;
   domain?: string;
   category?: PageCategory;
+  collectionId?: string;
 }
 
 export interface SearchResult {

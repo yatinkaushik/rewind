@@ -7,6 +7,8 @@ import type {
   BlockedDomainRecord,
   ChatMessageRecord,
   ChunkRecord,
+  CollectionItemRecord,
+  CollectionRecord,
   ConversationRecord,
   DocumentRecord,
   EmbeddingRecord,
@@ -625,6 +627,8 @@ export class RewindRepository {
         this.db.keywordIndex,
         this.db.indexingJobs,
         this.db.messages,
+        this.db.collections,
+        this.db.collectionItems,
       ],
       async () => {
         const existing = await this.db.documents.get(documentId);
@@ -636,6 +640,27 @@ export class RewindRepository {
         await this.db.embeddings.where('documentId').equals(documentId).delete();
         await this.db.keywordIndex.where('documentId').equals(documentId).delete();
         await this.db.indexingJobs.where('documentId').equals(documentId).delete();
+
+        const links = await this.db.collectionItems.where('documentId').equals(documentId).toArray();
+        if (links.length > 0) {
+          await this.db.collectionItems.where('documentId').equals(documentId).delete();
+          for (const link of links) {
+            const remainingCount = await this.db.collectionItems
+              .where('collectionId')
+              .equals(link.collectionId)
+              .count();
+            const col = await this.db.collections.get(link.collectionId);
+            if (!col) continue;
+            if (col.kind === 'auto' && remainingCount === 0) {
+              await this.db.collections.delete(col.id);
+            } else {
+              await this.db.collections.update(col.id, {
+                documentCount: remainingCount,
+                updatedAt: Date.now(),
+              });
+            }
+          }
+        }
 
         // Scrub deleted memory citations AND stored answer excerpts from conversation messages
         await this.db.messages
@@ -681,6 +706,8 @@ export class RewindRepository {
         this.db.indexingJobs,
         this.db.conversations,
         this.db.messages,
+        this.db.collections,
+        this.db.collectionItems,
         this.db.blockedDomains,
         this.db.settings,
       ],
@@ -694,6 +721,8 @@ export class RewindRepository {
           this.db.indexingJobs.clear(),
           this.db.conversations.clear(),
           this.db.messages.clear(),
+          this.db.collections.clear(),
+          this.db.collectionItems.clear(),
         ]);
         if (resetSettings) {
           await this.db.blockedDomains.clear();
@@ -875,7 +904,7 @@ export class RewindRepository {
 
     return {
       exportedAt: new Date().toISOString(),
-      schemaVersion: 2,
+      schemaVersion: 3,
       settings: {
         ...safeSettings,
         hasGeminiApiKey: Boolean(_redactedApiKey),
@@ -886,5 +915,145 @@ export class RewindRepository {
       conversations,
       messages,
     };
+  }
+
+  async listCollections(): Promise<CollectionRecord[]> {
+    const all = await this.db.collections.toArray();
+    all.sort((a, b) => {
+      if (a.kind !== b.kind) return a.kind === 'manual' ? -1 : 1;
+      return b.updatedAt - a.updatedAt;
+    });
+    return all.filter((c) => c.kind === 'manual' || c.documentCount >= 2);
+  }
+
+  async getCollectionDocuments(collectionId: string): Promise<DocumentRecord[]> {
+    const links = await this.db.collectionItems.where('collectionId').equals(collectionId).toArray();
+    if (links.length === 0) return [];
+    const docs = (await this.db.documents.bulkGet(links.map((l) => l.documentId))).filter(
+      Boolean,
+    ) as DocumentRecord[];
+    docs.sort((a, b) => b.lastVisitedAt - a.lastVisitedAt);
+    return docs;
+  }
+
+  async createCollection(rawName: string): Promise<CollectionRecord> {
+    const name = rawName.trim().slice(0, 80);
+    if (!name) throw new Error('Collection name is required.');
+    const now = Date.now();
+    const record: CollectionRecord = {
+      id: `col_${crypto.randomUUID().slice(0, 12)}`,
+      name,
+      kind: 'manual',
+      keywords: tokenizeText(name).slice(0, 5),
+      documentCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+    await this.db.collections.put(record);
+    return record;
+  }
+
+  async renameCollection(collectionId: string, rawName: string): Promise<CollectionRecord | null> {
+    const name = rawName.trim().slice(0, 80);
+    if (!name) throw new Error('Collection name cannot be empty.');
+    const existing = await this.db.collections.get(collectionId);
+    if (!existing) return null;
+    // Renaming converts an auto-suggested cluster into an explicit user-curated collection
+    const updated: CollectionRecord = {
+      ...existing,
+      name,
+      kind: 'manual',
+      updatedAt: Date.now(),
+    };
+    await this.db.collections.put(updated);
+    return updated;
+  }
+
+  async deleteCollection(collectionId: string, deleteMemories = false): Promise<void> {
+    const links = await this.db.collectionItems.where('collectionId').equals(collectionId).toArray();
+    if (deleteMemories) {
+      for (const l of links) {
+        await this.deleteDocumentCascade(l.documentId);
+      }
+    }
+    await this.db.transaction('rw', [this.db.collections, this.db.collectionItems], async () => {
+      await this.db.collectionItems.where('collectionId').equals(collectionId).delete();
+      await this.db.collections.delete(collectionId);
+    });
+  }
+
+  async addDocumentToCollection(collectionId: string, documentId: string): Promise<void> {
+    const now = Date.now();
+    await this.db.transaction(
+      'rw',
+      [this.db.collections, this.db.collectionItems, this.db.documents],
+      async () => {
+        const [col, doc] = await Promise.all([
+          this.db.collections.get(collectionId),
+          this.db.documents.get(documentId),
+        ]);
+        if (!col || !doc) return;
+        await this.db.collectionItems.put({
+          collectionId,
+          documentId,
+          assignmentSource: 'manual',
+          addedAt: now,
+        });
+        const count = await this.db.collectionItems.where('collectionId').equals(collectionId).count();
+        await this.db.collections.update(collectionId, {
+          documentCount: count,
+          updatedAt: now,
+        });
+      },
+    );
+  }
+
+  async removeDocumentFromCollection(collectionId: string, documentId: string): Promise<void> {
+    const now = Date.now();
+    await this.db.transaction('rw', [this.db.collections, this.db.collectionItems], async () => {
+      await this.db.collectionItems.delete([collectionId, documentId]);
+      const col = await this.db.collections.get(collectionId);
+      if (!col) return;
+      const count = await this.db.collectionItems.where('collectionId').equals(collectionId).count();
+      if (col.kind === 'auto' && count === 0) {
+        await this.db.collections.delete(collectionId);
+      } else {
+        await this.db.collections.update(collectionId, {
+          documentCount: count,
+          updatedAt: now,
+        });
+      }
+    });
+  }
+
+  async mergeCollections(sourceId: string, targetId: string): Promise<void> {
+    if (sourceId === targetId) return;
+    const now = Date.now();
+    await this.db.transaction('rw', [this.db.collections, this.db.collectionItems], async () => {
+      const [src, dst] = await Promise.all([
+        this.db.collections.get(sourceId),
+        this.db.collections.get(targetId),
+      ]);
+      if (!src || !dst) return;
+      const items = await this.db.collectionItems.where('collectionId').equals(sourceId).toArray();
+      const targetItems: CollectionItemRecord[] = items.map((item) => ({
+        collectionId: targetId,
+        documentId: item.documentId,
+        assignmentSource: 'manual',
+        score: item.score,
+        addedAt: item.addedAt,
+      }));
+      if (targetItems.length > 0) {
+        await this.db.collectionItems.bulkPut(targetItems);
+      }
+      await this.db.collectionItems.where('collectionId').equals(sourceId).delete();
+      await this.db.collections.delete(sourceId);
+      const count = await this.db.collectionItems.where('collectionId').equals(targetId).count();
+      await this.db.collections.update(targetId, {
+        kind: 'manual',
+        documentCount: count,
+        updatedAt: now,
+      });
+    });
   }
 }

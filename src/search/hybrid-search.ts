@@ -26,6 +26,7 @@ function mergeFilters(parsed: SearchFilters, explicit?: SearchFilters): SearchFi
     dateTo: explicit?.dateTo ?? parsed.dateTo,
     domain: explicit?.domain ? normalizeDomainRule(explicit.domain) : parsed.domain,
     category: explicit?.category ?? parsed.category,
+    collectionId: explicit?.collectionId ?? parsed.collectionId,
   };
 }
 
@@ -50,7 +51,11 @@ async function resolveCandidateDocIds(
 ): Promise<Set<string>> {
   let candidates: DocumentRecord[];
 
-  if (filters.category) {
+  if (filters.collectionId) {
+    const links = await db.collectionItems.where('collectionId').equals(filters.collectionId).toArray();
+    const docs = await db.documents.bulkGet(links.map((l) => l.documentId));
+    candidates = docs.filter(Boolean) as DocumentRecord[];
+  } else if (filters.category) {
     candidates = await db.documents.where('category').equals(filters.category).toArray();
   } else if (filters.domain) {
     const target = normalizeDomainRule(filters.domain);
@@ -91,7 +96,8 @@ export async function executeHybridSearch(
     filters.dateFrom !== undefined ||
     filters.dateTo !== undefined ||
     filters.domain !== undefined ||
-    filters.category !== undefined;
+    filters.category !== undefined ||
+    filters.collectionId !== undefined;
 
   const totalDocCount = await db.documents.count();
   if (totalDocCount === 0) {

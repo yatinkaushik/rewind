@@ -100,10 +100,12 @@ export const SearchView: React.FC = () => {
     isSearching,
     searchError,
     modelStatus,
+    collections,
     setSearchQuery,
     setSearchFilters,
     runSearch,
     deleteDocument,
+    addToCollection,
     setActiveTab,
     warmupEmbeddings,
   } = useRewindStore();
@@ -161,8 +163,12 @@ export const SearchView: React.FC = () => {
   };
 
   const hasActiveFilters = Boolean(
-    searchFilters.dateFrom || searchFilters.domain || searchFilters.category,
+    searchFilters.dateFrom ||
+      searchFilters.domain ||
+      searchFilters.category ||
+      searchFilters.collectionId,
   );
+  const activeCollectionFilter = collections.find((c) => c.id === searchFilters.collectionId);
 
   return (
     <div className="flex flex-col h-full">
@@ -323,6 +329,23 @@ export const SearchView: React.FC = () => {
             }}
           />
         )}
+        {activeCollectionFilter && (
+          <div className="mt-2 flex items-center justify-between gap-2 text-[11px] px-2 py-1 rounded bg-[var(--rw-surface-muted)]">
+            <span className="truncate">
+              Searching inside <strong>{activeCollectionFilter.name}</strong>
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                const { collectionId: _removed, ...rest } = searchFilters;
+                setSearchFilters(rest);
+              }}
+              className="underline cursor-pointer shrink-0"
+            >
+              Clear
+            </button>
+          </div>
+        )}
         {modelStatus && modelStatus.state !== 'ready' && (
           <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-[var(--rw-text-muted)]">
             <span className="truncate">
@@ -468,6 +491,25 @@ export const SearchView: React.FC = () => {
                     >
                       <ExternalLink className="w-3.5 h-3.5" />
                     </button>
+                  )}
+                  {collections.length > 0 && (
+                    <select
+                      aria-label={`Add ${res.document.title} to collection`}
+                      defaultValue=""
+                      onChange={(e) => {
+                        const colId = e.target.value;
+                        e.target.value = '';
+                        if (colId) void addToCollection(colId, res.document.id);
+                      }}
+                      className="max-w-[76px] px-1 py-0.5 rounded border border-[var(--rw-border)] bg-[var(--rw-bg)] text-[10px] text-[var(--rw-text-muted)] cursor-pointer"
+                    >
+                      <option value="">+ Topic</option>
+                      {collections.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name}
+                        </option>
+                      ))}
+                    </select>
                   )}
                   <button
                     type="button"

@@ -4,6 +4,8 @@ import type {
   CategoryRecord,
   ChatMessageRecord,
   ChunkRecord,
+  CollectionItemRecord,
+  CollectionRecord,
   ConversationRecord,
   DocumentRecord,
   EmbeddingRecord,
@@ -14,7 +16,7 @@ import type {
   VisitRecord,
 } from '@/types/domain';
 
-export const CURRENT_SCHEMA_VERSION = 2;
+export const CURRENT_SCHEMA_VERSION = 3;
 
 export const DEFAULT_SETTINGS: RewindSettings = {
   id: 'singleton',
@@ -31,6 +33,7 @@ export const DEFAULT_SETTINGS: RewindSettings = {
   persistGeminiKeyLocally: false,
   geminiModel: 'gemini-2.5-flash',
   embeddingModel: 'Xenova/all-MiniLM-L6-v2',
+  autoCollectionsEnabled: true,
   perSiteDisabledDomains: [],
   updatedAt: 0,
 };
@@ -43,6 +46,8 @@ export class RewindDatabase extends Dexie {
   keywordIndex!: Table<KeywordIndexEntry, [string, string]>;
   indexingJobs!: Table<IndexingJobRecord, string>;
   categories!: Table<CategoryRecord, string>;
+  collections!: Table<CollectionRecord, string>;
+  collectionItems!: Table<CollectionItemRecord, [string, string]>;
   blockedDomains!: Table<BlockedDomainRecord, string>;
   conversations!: Table<ConversationRecord, string>;
   messages!: Table<ChatMessageRecord, string>;
@@ -80,6 +85,23 @@ export class RewindDatabase extends Dexie {
           .modify((doc: Partial<DocumentRecord>) => {
             if (!doc.updatedAt) {
               doc.updatedAt = doc.lastVisitedAt ?? Date.now();
+            }
+          });
+      });
+
+    // v3: adds manual & auto-clustered smart collections without disturbing existing memories
+    this.version(3)
+      .stores({
+        collections: 'id, kind, updatedAt, documentCount',
+        collectionItems: '[collectionId+documentId], collectionId, documentId, addedAt',
+      })
+      .upgrade(async (tx) => {
+        await tx
+          .table('settings')
+          .toCollection()
+          .modify((s: Partial<RewindSettings>) => {
+            if (s.autoCollectionsEnabled === undefined) {
+              s.autoCollectionsEnabled = true;
             }
           });
       });

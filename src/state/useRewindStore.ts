@@ -5,6 +5,7 @@ import type {
   AiProviderMode,
   BlockedDomainRecord,
   ChatMessageRecord,
+  CollectionRecord,
   ConversationRecord,
   DocumentRecord,
   ModelStatus,
@@ -22,7 +23,7 @@ import type {
   TimelineResponsePayload,
 } from '@/types/messages';
 
-export type SidePanelTab = 'search' | 'ask' | 'timeline' | 'settings';
+export type SidePanelTab = 'search' | 'ask' | 'collections' | 'timeline' | 'settings';
 
 interface RewindState {
   initialized: boolean;
@@ -57,6 +58,12 @@ interface RewindState {
   timelineTotal: number;
   isLoadingTimeline: boolean;
 
+  // Collections state
+  collections: CollectionRecord[];
+  activeCollectionId: string | null;
+  collectionDocs: DocumentRecord[];
+  isLoadingCollections: boolean;
+
   // Actions
   setActiveTab: (tab: SidePanelTab) => void;
   bootstrap: () => Promise<void>;
@@ -78,6 +85,15 @@ interface RewindState {
   askAi: (question: string, modeOverride?: AiProviderMode) => Promise<void>;
   selectConversation: (conversationId: string | null) => Promise<void>;
   deleteConversation: (conversationId: string) => Promise<void>;
+  loadCollections: () => Promise<void>;
+  selectCollection: (collectionId: string | null) => Promise<void>;
+  createCollection: (name: string) => Promise<CollectionRecord>;
+  renameCollection: (collectionId: string, name: string) => Promise<void>;
+  deleteCollection: (collectionId: string, deleteMemories?: boolean) => Promise<void>;
+  addToCollection: (collectionId: string, documentId: string) => Promise<void>;
+  removeFromCollection: (collectionId: string, documentId: string) => Promise<void>;
+  mergeCollections: (sourceId: string, targetId: string) => Promise<void>;
+  syncAutoCollections: () => Promise<number>;
   importHistory: (daysBack?: number) => Promise<{ imported: number; skippedExisting: number }>;
   indexPdfPayload: (payload: IndexPdfPayload) => Promise<{ documentId: string; chunkCount: number }>;
   exportData: () => Promise<Record<string, unknown>>;
@@ -114,6 +130,11 @@ export const useRewindStore = create<RewindState>((set, get) => ({
   timelineTotal: 0,
   isLoadingTimeline: false,
 
+  collections: [],
+  activeCollectionId: null,
+  collectionDocs: [],
+  isLoadingCollections: false,
+
   setActiveTab: (tab) => set({ activeTab: tab }),
 
   bootstrap: async () => {
@@ -139,12 +160,13 @@ export const useRewindStore = create<RewindState>((set, get) => ({
     }
 
     try {
-      const [settings, modelStatus, storageStats, blockedDomains, conversations] = await Promise.all([
+      const [settings, modelStatus, storageStats, blockedDomains, conversations, collections] = await Promise.all([
         sendRuntimeMessage<RewindSettings>({ type: 'GET_SETTINGS' }),
         sendRuntimeMessage<ModelStatus>({ type: 'GET_MODEL_STATUS' }),
         sendRuntimeMessage<StorageStats>({ type: 'GET_STORAGE_STATS' }),
         sendRuntimeMessage<BlockedDomainRecord[]>({ type: 'GET_BLOCKED_DOMAINS' }),
         sendRuntimeMessage<ConversationRecord[]>({ type: 'LIST_CONVERSATIONS' }),
+        sendRuntimeMessage<CollectionRecord[]>({ type: 'LIST_COLLECTIONS' }),
       ]);
       applyThemePreference(settings.theme);
       set({
@@ -154,6 +176,7 @@ export const useRewindStore = create<RewindState>((set, get) => ({
         storageStats,
         blockedDomains,
         conversations,
+        collections,
       });
       await get().refreshActiveTabDomain();
       if (typeof window !== 'undefined' && window.location.search) {
@@ -388,6 +411,88 @@ export const useRewindStore = create<RewindState>((set, get) => ({
       activeConversationId: s.activeConversationId === conversationId ? null : s.activeConversationId,
       messages: s.activeConversationId === conversationId ? [] : s.messages,
     }));
+  },
+
+  loadCollections: async () => {
+    set({ isLoadingCollections: true });
+    try {
+      const collections = await sendRuntimeMessage<CollectionRecord[]>({ type: 'LIST_COLLECTIONS' });
+      set({ collections, isLoadingCollections: false });
+    } catch {
+      set({ isLoadingCollections: false });
+    }
+  },
+
+  selectCollection: async (collectionId) => {
+    if (!collectionId) {
+      set({ activeCollectionId: null, collectionDocs: [] });
+      return;
+    }
+    set({ activeCollectionId: collectionId, isLoadingCollections: true });
+    try {
+      const docs = await sendRuntimeMessage<DocumentRecord[]>({
+        type: 'GET_COLLECTION_DOCUMENTS',
+        collectionId,
+      });
+      set({ collectionDocs: docs, isLoadingCollections: false });
+    } catch {
+      set({ isLoadingCollections: false });
+    }
+  },
+
+  createCollection: async (name) => {
+    const created = await sendRuntimeMessage<CollectionRecord>({ type: 'CREATE_COLLECTION', name });
+    await get().loadCollections();
+    return created;
+  },
+
+  renameCollection: async (collectionId, name) => {
+    await sendRuntimeMessage({ type: 'RENAME_COLLECTION', collectionId, name });
+    await get().loadCollections();
+  },
+
+  deleteCollection: async (collectionId, deleteMemories = false) => {
+    await sendRuntimeMessage({ type: 'DELETE_COLLECTION', collectionId, deleteMemories });
+    set((s) => ({
+      activeCollectionId: s.activeCollectionId === collectionId ? null : s.activeCollectionId,
+      collectionDocs: s.activeCollectionId === collectionId ? [] : s.collectionDocs,
+    }));
+    await Promise.all([get().loadCollections(), get().refreshStatsAndModel()]);
+  },
+
+  addToCollection: async (collectionId, documentId) => {
+    await sendRuntimeMessage({ type: 'ADD_TO_COLLECTION', collectionId, documentId });
+    await get().loadCollections();
+    if (get().activeCollectionId === collectionId) {
+      await get().selectCollection(collectionId);
+    }
+  },
+
+  removeFromCollection: async (collectionId, documentId) => {
+    await sendRuntimeMessage({ type: 'REMOVE_FROM_COLLECTION', collectionId, documentId });
+    await get().loadCollections();
+    if (get().activeCollectionId === collectionId) {
+      await get().selectCollection(collectionId);
+    }
+  },
+
+  mergeCollections: async (sourceId, targetId) => {
+    await sendRuntimeMessage({ type: 'MERGE_COLLECTIONS', sourceId, targetId });
+    set((s) => ({
+      activeCollectionId: s.activeCollectionId === sourceId ? targetId : s.activeCollectionId,
+    }));
+    await get().loadCollections();
+    if (get().activeCollectionId) {
+      await get().selectCollection(get().activeCollectionId);
+    }
+  },
+
+  syncAutoCollections: async () => {
+    const res = await sendRuntimeMessage<{ assigned: number; collections: CollectionRecord[] }>({
+      type: 'SYNC_AUTO_COLLECTIONS',
+    });
+    set({ collections: res.collections });
+    return res.assigned;
   },
 
   importHistory: async (daysBack = 30) => {

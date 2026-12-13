@@ -7,6 +7,7 @@ import { RewindRepository } from '@/db/repository';
 import { getDb } from '@/db/schema';
 import { evaluatePagePrivacy } from '@/privacy/sensitive-rules';
 import { sanitizeAndNormalizeUrl } from '@/privacy/url-sanitizer';
+import { syncAutoCollections } from '@/search/clustering';
 import { executeHybridSearch } from '@/search/hybrid-search';
 import { VectorIndexCache } from '@/search/vector';
 import type { ChatMessageRecord, ModelStatus, RewindSettings } from '@/types/domain';
@@ -781,6 +782,62 @@ export default defineBackground(() => {
           case 'DELETE_CONVERSATION': {
             await repo.deleteConversation(req.conversationId);
             sendResponse({ ok: true, data: true } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'LIST_COLLECTIONS': {
+            const list = await repo.listCollections();
+            sendResponse({ ok: true, data: list } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'GET_COLLECTION_DOCUMENTS': {
+            const docs = await repo.getCollectionDocuments(req.collectionId);
+            sendResponse({ ok: true, data: docs } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'CREATE_COLLECTION': {
+            const created = await repo.createCollection(req.name);
+            sendResponse({ ok: true, data: created } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'RENAME_COLLECTION': {
+            const updated = await repo.renameCollection(req.collectionId, req.name);
+            sendResponse({ ok: true, data: updated } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'DELETE_COLLECTION': {
+            await repo.deleteCollection(req.collectionId, Boolean(req.deleteMemories));
+            if (req.deleteMemories) vectorCache.invalidate();
+            sendResponse({ ok: true, data: true } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'ADD_TO_COLLECTION': {
+            await repo.addDocumentToCollection(req.collectionId, req.documentId);
+            sendResponse({ ok: true, data: true } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'REMOVE_FROM_COLLECTION': {
+            await repo.removeDocumentFromCollection(req.collectionId, req.documentId);
+            sendResponse({ ok: true, data: true } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'MERGE_COLLECTIONS': {
+            await repo.mergeCollections(req.sourceId, req.targetId);
+            sendResponse({ ok: true, data: true } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'SYNC_AUTO_COLLECTIONS': {
+            const assigned = await syncAutoCollections(db);
+            const list = await repo.listCollections();
+            sendResponse({ ok: true, data: { assigned, collections: list } } satisfies RuntimeResponse);
             return;
           }
         }

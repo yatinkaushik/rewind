@@ -1,6 +1,7 @@
 import React, { useEffect } from 'react';
-import { Clock, Pause, Play, Search, Settings, Sparkles } from 'lucide-react';
+import { Clock, FolderKanban, Pause, Play, Search, Settings, Sparkles } from 'lucide-react';
 import { AskAiView } from '@/components/AskAiView';
+import { CollectionsView } from '@/components/CollectionsView';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { OnboardingView } from '@/components/OnboardingView';
 import { SearchView } from '@/components/SearchView';
@@ -13,6 +14,7 @@ import type { ModelStatus } from '@/types/domain';
 const TABS: Array<{ id: SidePanelTab; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { id: 'search', label: 'Search', icon: Search },
   { id: 'ask', label: 'Ask AI', icon: Sparkles },
+  { id: 'collections', label: 'Topics', icon: FolderKanban },
   { id: 'timeline', label: 'Timeline', icon: Clock },
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
@@ -92,7 +94,7 @@ export const SidePanelApp: React.FC = () => {
 
       <nav
         aria-label="Primary navigation"
-        className="grid grid-cols-4 border-b border-[var(--rw-border)] bg-[var(--rw-surface)]"
+        className="grid grid-cols-5 border-b border-[var(--rw-border)] bg-[var(--rw-surface)]"
       >
         {TABS.map((tab) => {
           const Icon = tab.icon;
@@ -104,7 +106,7 @@ export const SidePanelApp: React.FC = () => {
               onClick={() => setActiveTab(tab.id)}
               aria-current={active ? 'page' : undefined}
               className={cn(
-                'flex items-center justify-center gap-1.5 py-2 text-xs font-medium border-b-2 transition-colors duration-75 cursor-pointer',
+                'flex items-center justify-center gap-1 py-2 text-[11px] font-medium border-b-2 transition-colors duration-75 cursor-pointer whitespace-nowrap px-1',
                 active
                   ? 'border-[var(--rw-accent)] text-[var(--rw-text)]'
                   : 'border-transparent text-[var(--rw-text-muted)] hover:text-[var(--rw-text)]',
@@ -121,6 +123,7 @@ export const SidePanelApp: React.FC = () => {
         <ErrorBoundary>
           {activeTab === 'search' && <SearchView />}
           {activeTab === 'ask' && <AskAiView />}
+          {activeTab === 'collections' && <CollectionsView />}
           {activeTab === 'timeline' && <TimelineView />}
           {activeTab === 'settings' && <SettingsView />}
         </ErrorBoundary>

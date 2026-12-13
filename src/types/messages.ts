@@ -59,6 +59,15 @@ export type RuntimeRequest =
   | { type: 'LIST_CONVERSATIONS' }
   | { type: 'GET_CONVERSATION_MESSAGES'; conversationId: string }
   | { type: 'DELETE_CONVERSATION'; conversationId: string }
+  | { type: 'LIST_COLLECTIONS' }
+  | { type: 'GET_COLLECTION_DOCUMENTS'; collectionId: string }
+  | { type: 'CREATE_COLLECTION'; name: string }
+  | { type: 'RENAME_COLLECTION'; collectionId: string; name: string }
+  | { type: 'DELETE_COLLECTION'; collectionId: string; deleteMemories?: boolean }
+  | { type: 'ADD_TO_COLLECTION'; collectionId: string; documentId: string }
+  | { type: 'REMOVE_FROM_COLLECTION'; collectionId: string; documentId: string }
+  | { type: 'MERGE_COLLECTIONS'; sourceId: string; targetId: string }
+  | { type: 'SYNC_AUTO_COLLECTIONS' }
   | { type: 'TRIGGER_QUEUE_PROCESSING' }
   | { type: 'OFFSCREEN_INIT_EMBEDDER'; modelId: string }
   | { type: 'OFFSCREEN_EMBED_TEXTS'; texts: string[]; modelId: string; role?: 'query' | 'passage' }
@@ -112,6 +121,15 @@ const VALID_TYPES = new Set<string>([
   'LIST_CONVERSATIONS',
   'GET_CONVERSATION_MESSAGES',
   'DELETE_CONVERSATION',
+  'LIST_COLLECTIONS',
+  'GET_COLLECTION_DOCUMENTS',
+  'CREATE_COLLECTION',
+  'RENAME_COLLECTION',
+  'DELETE_COLLECTION',
+  'ADD_TO_COLLECTION',
+  'REMOVE_FROM_COLLECTION',
+  'MERGE_COLLECTIONS',
+  'SYNC_AUTO_COLLECTIONS',
   'TRIGGER_QUEUE_PROCESSING',
   'OFFSCREEN_INIT_EMBEDDER',
   'OFFSCREEN_EMBED_TEXTS',
@@ -182,6 +200,8 @@ export function validateRuntimeRequest(raw: unknown): RuntimeRequest | null {
     case 'GET_MODEL_STATUS':
     case 'WARMUP_EMBEDDINGS':
     case 'LIST_CONVERSATIONS':
+    case 'LIST_COLLECTIONS':
+    case 'SYNC_AUTO_COLLECTIONS':
     case 'TRIGGER_QUEUE_PROCESSING':
     case 'CLEAR_GEMINI_API_KEY':
       return { type: raw.type } as RuntimeRequest;
@@ -376,6 +396,77 @@ export function validateRuntimeRequest(raw: unknown): RuntimeRequest | null {
     case 'DELETE_CONVERSATION': {
       if (typeof raw.conversationId !== 'string' || raw.conversationId.length === 0) return null;
       return { type: raw.type, conversationId: raw.conversationId.slice(0, 128) };
+    }
+
+    case 'GET_COLLECTION_DOCUMENTS': {
+      if (typeof raw.collectionId !== 'string' || raw.collectionId.length === 0) return null;
+      return { type: 'GET_COLLECTION_DOCUMENTS', collectionId: raw.collectionId.slice(0, 128) };
+    }
+
+    case 'CREATE_COLLECTION': {
+      if (typeof raw.name !== 'string' || raw.name.trim().length === 0 || raw.name.length > 100) {
+        return null;
+      }
+      return { type: 'CREATE_COLLECTION', name: raw.name.trim() };
+    }
+
+    case 'RENAME_COLLECTION': {
+      if (
+        typeof raw.collectionId !== 'string' ||
+        raw.collectionId.length === 0 ||
+        typeof raw.name !== 'string' ||
+        raw.name.trim().length === 0 ||
+        raw.name.length > 100
+      ) {
+        return null;
+      }
+      return {
+        type: 'RENAME_COLLECTION',
+        collectionId: raw.collectionId.slice(0, 128),
+        name: raw.name.trim(),
+      };
+    }
+
+    case 'DELETE_COLLECTION': {
+      if (typeof raw.collectionId !== 'string' || raw.collectionId.length === 0) return null;
+      return {
+        type: 'DELETE_COLLECTION',
+        collectionId: raw.collectionId.slice(0, 128),
+        deleteMemories: Boolean(raw.deleteMemories),
+      };
+    }
+
+    case 'ADD_TO_COLLECTION':
+    case 'REMOVE_FROM_COLLECTION': {
+      if (
+        typeof raw.collectionId !== 'string' ||
+        raw.collectionId.length === 0 ||
+        typeof raw.documentId !== 'string' ||
+        raw.documentId.length === 0
+      ) {
+        return null;
+      }
+      return {
+        type: raw.type,
+        collectionId: raw.collectionId.slice(0, 128),
+        documentId: raw.documentId.slice(0, 128),
+      };
+    }
+
+    case 'MERGE_COLLECTIONS': {
+      if (
+        typeof raw.sourceId !== 'string' ||
+        raw.sourceId.length === 0 ||
+        typeof raw.targetId !== 'string' ||
+        raw.targetId.length === 0
+      ) {
+        return null;
+      }
+      return {
+        type: 'MERGE_COLLECTIONS',
+        sourceId: raw.sourceId.slice(0, 128),
+        targetId: raw.targetId.slice(0, 128),
+      };
     }
 
     case 'OFFSCREEN_INIT_EMBEDDER':
