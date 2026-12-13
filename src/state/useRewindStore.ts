@@ -10,6 +10,7 @@ import type {
   DocumentRecord,
   ModelStatus,
   PageCategory,
+  RelatedMemoryItem,
   RewindSettings,
   SearchFilters,
   SearchResult,
@@ -101,6 +102,7 @@ interface RewindState {
   mergeCollections: (sourceId: string, targetId: string) => Promise<void>;
   syncAutoCollections: () => Promise<number>;
   loadSessions: (query?: string) => Promise<void>;
+  getRelatedMemories: (documentId: string, limit?: number) => Promise<RelatedMemoryItem[]>;
   importHistory: (daysBack?: number) => Promise<{ imported: number; skippedExisting: number }>;
   indexPdfPayload: (payload: IndexPdfPayload) => Promise<{ documentId: string; chunkCount: number }>;
   exportData: (opts?: { includeEmbeddings?: boolean; includeConversations?: boolean }) => Promise<Record<string, unknown>>;
@@ -525,6 +527,14 @@ export const useRewindStore = create<RewindState>((set, get) => ({
     } catch {
       set({ isLoadingSessions: false });
     }
+  },
+
+  getRelatedMemories: async (documentId, limit = 4) => {
+    return sendRuntimeMessage<RelatedMemoryItem[]>({
+      type: 'GET_RELATED_MEMORIES',
+      documentId,
+      limit,
+    });
   },
 
   importHistory: async (daysBack = 30) => {

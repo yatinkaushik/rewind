@@ -4,6 +4,7 @@ import {
   FileText,
   Filter,
   Loader2,
+  Network,
   Search,
   Sparkles,
   Trash2,
@@ -12,7 +13,7 @@ import {
 import { cn } from '@/lib/cn';
 import { isSafeHttpUrl } from '@/lib/url-guard';
 import { useRewindStore } from '@/state/useRewindStore';
-import type { IndexingStatus, PageCategory } from '@/types/domain';
+import type { IndexingStatus, PageCategory, RelatedMemoryItem } from '@/types/domain';
 import { PdfImportDrawer } from './PdfImportDrawer';
 
 const SUGGESTED_QUERIES = [
@@ -106,6 +107,7 @@ export const SearchView: React.FC = () => {
     runSearch,
     deleteDocument,
     addToCollection,
+    getRelatedMemories,
     setActiveTab,
     warmupEmbeddings,
   } = useRewindStore();
@@ -113,7 +115,29 @@ export const SearchView: React.FC = () => {
   const [showFilters, setShowFilters] = useState(false);
   const [showPdfDrawer, setShowPdfDrawer] = useState(false);
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const [expandedRelatedDocId, setExpandedRelatedDocId] = useState<string | null>(null);
+  const [relatedByDoc, setRelatedByDoc] = useState<Record<string, RelatedMemoryItem[]>>({});
+  const [loadingRelatedDocId, setLoadingRelatedDocId] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement>(null);
+
+  const toggleRelated = async (docId: string) => {
+    if (expandedRelatedDocId === docId) {
+      setExpandedRelatedDocId(null);
+      return;
+    }
+    setExpandedRelatedDocId(docId);
+    if (!relatedByDoc[docId]) {
+      setLoadingRelatedDocId(docId);
+      try {
+        const items = await getRelatedMemories(docId, 4);
+        setRelatedByDoc((prev) => ({ ...prev, [docId]: items }));
+      } catch {
+        setRelatedByDoc((prev) => ({ ...prev, [docId]: [] }));
+      } finally {
+        setLoadingRelatedDocId(null);
+      }
+    }
+  };
 
   useEffect(() => {
     setSelectedIndex(0);
@@ -544,10 +568,48 @@ export const SearchView: React.FC = () => {
                     </span>
                   ))}
                 </div>
-                {res.document.visitCount > 1 && (
-                  <span>{res.document.visitCount} visits</span>
-                )}
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void toggleRelated(res.document.id)}
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-[var(--rw-border)] hover:bg-[var(--rw-surface-muted)] cursor-pointer"
+                  >
+                    <Network className="w-2.5 h-2.5" />
+                    Related
+                  </button>
+                  {res.document.visitCount > 1 && (
+                    <span>{res.document.visitCount} visits</span>
+                  )}
+                </div>
               </div>
+
+              {expandedRelatedDocId === res.document.id && (
+                <div className="mt-2 pt-2 border-t border-[var(--rw-border)] space-y-1.5 text-[11px]">
+                  <p className="font-medium text-[var(--rw-text)]">Related memories</p>
+                  {loadingRelatedDocId === res.document.id && (
+                    <p className="text-[var(--rw-text-muted)]">Finding connected memories…</p>
+                  )}
+                  {loadingRelatedDocId !== res.document.id &&
+                    (relatedByDoc[res.document.id]?.length ?? 0) === 0 && (
+                      <p className="text-[var(--rw-text-muted)]">
+                        No strongly connected pages found yet.
+                      </p>
+                    )}
+                  {relatedByDoc[res.document.id]?.map((rel) => (
+                    <button
+                      key={rel.document.id}
+                      type="button"
+                      onClick={() => openUrl(rel.document.url)}
+                      className="w-full text-left p-1.5 rounded bg-[var(--rw-surface-muted)] hover:opacity-85 cursor-pointer space-y-0.5"
+                    >
+                      <p className="font-medium text-[var(--rw-text)] truncate">{rel.document.title}</p>
+                      <p className="text-[10px] text-[var(--rw-text-muted)] truncate">
+                        {rel.document.domain} · {rel.reasons.slice(0, 2).join(' · ')}
+                      </p>
+                    </button>
+                  ))}
+                </div>
+              )}
             </article>
           );
         })}

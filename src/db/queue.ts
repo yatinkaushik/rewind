@@ -1,6 +1,7 @@
 import type { RewindDatabase } from './schema';
 import type { RewindRepository } from './repository';
 import { assignDocumentToAutoCollection } from '@/search/clustering';
+import { updateKnowledgeGraphForDocument } from '@/search/knowledge-graph';
 import type { ChunkRecord, IndexingJobRecord } from '@/types/domain';
 
 export type EmbedChunksHandler = (
@@ -215,6 +216,7 @@ export class DurableIndexingQueue {
 
       await this.repo.saveChunkEmbeddings(job.documentId, model, pairs);
       await assignDocumentToAutoCollection(this.db, job.documentId).catch(() => undefined);
+      await updateKnowledgeGraphForDocument(this.db, job.documentId).catch(() => undefined);
       await this.db.indexingJobs.update(job.id, {
         status: 'completed',
         lockedAt: undefined,

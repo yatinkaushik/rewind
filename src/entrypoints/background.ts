@@ -13,6 +13,7 @@ import { evaluatePagePrivacy } from '@/privacy/sensitive-rules';
 import { sanitizeAndNormalizeUrl } from '@/privacy/url-sanitizer';
 import { syncAutoCollections } from '@/search/clustering';
 import { executeHybridSearch } from '@/search/hybrid-search';
+import { getRelatedMemories } from '@/search/knowledge-graph';
 import { reconstructBrowsingSessions } from '@/search/sessions';
 import { VectorIndexCache } from '@/search/vector';
 import type { ChatMessageRecord, DocumentRecord, ModelStatus, RewindSettings } from '@/types/domain';
@@ -882,6 +883,12 @@ export default defineBackground(() => {
               limit: req.limit,
             });
             sendResponse({ ok: true, data: sessions } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'GET_RELATED_MEMORIES': {
+            const related = await getRelatedMemories(db, req.documentId, req.limit);
+            sendResponse({ ok: true, data: related } satisfies RuntimeResponse);
             return;
           }
         }

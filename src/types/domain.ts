@@ -132,6 +132,26 @@ export interface CollectionItemRecord {
   addedAt: number;
 }
 
+export interface GraphEdgeRecord {
+  id: string; // `${sourceDocId}=>${targetDocId}`
+  sourceDocId: string;
+  targetDocId: string;
+  weight: number;
+  reasons: string[];
+  sharedEntities: string[];
+  similarity?: number;
+  modelId?: string;
+  updatedAt: number;
+}
+
+export interface RelatedMemoryItem {
+  document: DocumentRecord;
+  weight: number;
+  reasons: string[];
+  sharedEntities: string[];
+  similarity?: number;
+}
+
 export interface BlockedDomainRecord {
   domain: string; // normalized lowercase hostname or rule
   reason: 'user' | 'default_sensitive';

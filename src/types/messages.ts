@@ -70,6 +70,7 @@ export type RuntimeRequest =
   | { type: 'MERGE_COLLECTIONS'; sourceId: string; targetId: string }
   | { type: 'SYNC_AUTO_COLLECTIONS' }
   | { type: 'GET_SESSIONS'; query?: string; limit?: number }
+  | { type: 'GET_RELATED_MEMORIES'; documentId: string; limit?: number }
   | { type: 'TRIGGER_QUEUE_PROCESSING' }
   | { type: 'OFFSCREEN_INIT_EMBEDDER'; modelId: string }
   | { type: 'OFFSCREEN_EMBED_TEXTS'; texts: string[]; modelId: string; role?: 'query' | 'passage' }
@@ -134,6 +135,7 @@ const VALID_TYPES = new Set<string>([
   'MERGE_COLLECTIONS',
   'SYNC_AUTO_COLLECTIONS',
   'GET_SESSIONS',
+  'GET_RELATED_MEMORIES',
   'TRIGGER_QUEUE_PROCESSING',
   'OFFSCREEN_INIT_EMBEDDER',
   'OFFSCREEN_EMBED_TEXTS',
@@ -504,6 +506,19 @@ export function validateRuntimeRequest(raw: unknown): RuntimeRequest | null {
           ? Math.max(1, Math.min(100, Math.floor(raw.limit)))
           : 30;
       return { type: 'GET_SESSIONS', query: q, limit };
+    }
+
+    case 'GET_RELATED_MEMORIES': {
+      if (typeof raw.documentId !== 'string' || raw.documentId.length === 0) return null;
+      const limit =
+        typeof raw.limit === 'number' && Number.isFinite(raw.limit)
+          ? Math.max(1, Math.min(10, Math.floor(raw.limit)))
+          : 5;
+      return {
+        type: 'GET_RELATED_MEMORIES',
+        documentId: raw.documentId.slice(0, 128),
+        limit,
+      };
     }
 
     case 'OFFSCREEN_INIT_EMBEDDER':

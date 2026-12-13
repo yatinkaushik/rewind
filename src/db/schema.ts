@@ -9,6 +9,7 @@ import type {
   ConversationRecord,
   DocumentRecord,
   EmbeddingRecord,
+  GraphEdgeRecord,
   IndexingJobRecord,
   KeywordIndexEntry,
   RewindSettings,
@@ -16,7 +17,7 @@ import type {
   VisitRecord,
 } from '@/types/domain';
 
-export const CURRENT_SCHEMA_VERSION = 3;
+export const CURRENT_SCHEMA_VERSION = 4;
 
 export const DEFAULT_SETTINGS: RewindSettings = {
   id: 'singleton',
@@ -48,6 +49,7 @@ export class RewindDatabase extends Dexie {
   categories!: Table<CategoryRecord, string>;
   collections!: Table<CollectionRecord, string>;
   collectionItems!: Table<CollectionItemRecord, [string, string]>;
+  graphEdges!: Table<GraphEdgeRecord, string>;
   blockedDomains!: Table<BlockedDomainRecord, string>;
   conversations!: Table<ConversationRecord, string>;
   messages!: Table<ChatMessageRecord, string>;
@@ -105,6 +107,11 @@ export class RewindDatabase extends Dexie {
             }
           });
       });
+
+    // v4: adds bounded incremental local knowledge graph edges
+    this.version(4).stores({
+      graphEdges: 'id, sourceDocId, targetDocId, weight, updatedAt',
+    });
   }
 }
 

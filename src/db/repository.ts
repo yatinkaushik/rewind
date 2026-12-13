@@ -630,6 +630,7 @@ export class RewindRepository {
         this.db.messages,
         this.db.collections,
         this.db.collectionItems,
+        this.db.graphEdges,
       ],
       async () => {
         const existing = await this.db.documents.get(documentId);
@@ -641,6 +642,8 @@ export class RewindRepository {
         await this.db.embeddings.where('documentId').equals(documentId).delete();
         await this.db.keywordIndex.where('documentId').equals(documentId).delete();
         await this.db.indexingJobs.where('documentId').equals(documentId).delete();
+        await this.db.graphEdges.where('sourceDocId').equals(documentId).delete();
+        await this.db.graphEdges.where('targetDocId').equals(documentId).delete();
 
         const links = await this.db.collectionItems.where('documentId').equals(documentId).toArray();
         if (links.length > 0) {
@@ -709,6 +712,7 @@ export class RewindRepository {
         this.db.messages,
         this.db.collections,
         this.db.collectionItems,
+        this.db.graphEdges,
         this.db.blockedDomains,
         this.db.settings,
       ],
@@ -724,6 +728,7 @@ export class RewindRepository {
           this.db.messages.clear(),
           this.db.collections.clear(),
           this.db.collectionItems.clear(),
+          this.db.graphEdges.clear(),
         ]);
         if (resetSettings) {
           await this.db.blockedDomains.clear();
