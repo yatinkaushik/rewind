@@ -8,8 +8,50 @@ import { evaluatePagePrivacy } from '@/privacy/sensitive-rules';
 import { sanitizeAndNormalizeUrl } from '@/privacy/url-sanitizer';
 import { executeHybridSearch } from '@/search/hybrid-search';
 import { VectorIndexCache } from '@/search/vector';
-import type { ChatMessageRecord, ModelStatus } from '@/types/domain';
-import { validateRuntimeRequest, type RuntimeResponse } from '@/types/messages';
+import type { ChatMessageRecord, ModelStatus, RewindSettings } from '@/types/domain';
+import {
+  isAuthorizedSenderForRequest,
+  validateRuntimeRequest,
+  type RuntimeResponse,
+} from '@/types/messages';
+
+const SESSION_GEMINI_KEY = 'rewind_session_gemini_api_key';
+
+async function getSessionGeminiKey(): Promise<string | undefined> {
+  if (!chrome.storage?.session) return undefined;
+  const res = await chrome.storage.session.get(SESSION_GEMINI_KEY);
+  const val = res[SESSION_GEMINI_KEY];
+  return typeof val === 'string' && val.trim() ? val.trim() : undefined;
+}
+
+async function setSessionGeminiKey(key: string | undefined): Promise<void> {
+  if (!chrome.storage?.session) return;
+  if (!key) {
+    await chrome.storage.session.remove(SESSION_GEMINI_KEY);
+  } else {
+    await chrome.storage.session.set({ [SESSION_GEMINI_KEY]: key });
+  }
+}
+
+async function resolveEffectiveGeminiKey(settings: RewindSettings): Promise<string | undefined> {
+  const sessionKey = await getSessionGeminiKey();
+  if (sessionKey) return sessionKey;
+  if (settings.persistGeminiKeyLocally && settings.geminiApiKey?.trim()) {
+    return settings.geminiApiKey.trim();
+  }
+  return undefined;
+}
+
+function sanitizeSettingsForUi(
+  settings: RewindSettings,
+  hasKey: boolean,
+): RewindSettings {
+  const { geminiApiKey: _redacted, ...rest } = settings;
+  return {
+    ...rest,
+    hasGeminiApiKey: hasKey,
+  };
+}
 
 export default defineBackground(() => {
   const db = getDb();
@@ -158,6 +200,11 @@ export default defineBackground(() => {
       return false;
     }
 
+    if (!isAuthorizedSenderForRequest(req.type, sender, chrome.runtime.id)) {
+      sendResponse({ ok: false, error: 'Unauthorized sender context for this operation.' } satisfies RuntimeResponse);
+      return false;
+    }
+
     (async () => {
       try {
         await repo.init();
@@ -199,21 +246,103 @@ export default defineBackground(() => {
             })) as RuntimeResponse<ModelStatus> | undefined;
             if (res?.ok && res.data) {
               modelStatus = res.data;
+            } else {
+              modelStatus = {
+                state: 'fallback_keyword',
+                modelId: settings.embeddingModel,
+                backend: 'none',
+                progress: 0,
+                message: 'Semantic model unavailable; using keyword retrieval.',
+                lastError: res?.error,
+              };
             }
             void queue.processAvailableJobs(15);
             sendResponse({ ok: true, data: modelStatus } satisfies RuntimeResponse);
             return;
           }
 
+          case 'GET_RECORDING_STATE': {
+            const settings = await repo.getSettings();
+            sendResponse({
+              ok: true,
+              data: {
+                onboardingCompleted: settings.onboardingCompleted,
+                recordingConsentGranted: settings.recordingConsentGranted,
+                recordingEnabled: settings.recordingEnabled,
+              },
+            } satisfies RuntimeResponse);
+            return;
+          }
+
           case 'GET_SETTINGS': {
             const settings = await repo.getSettings();
-            sendResponse({ ok: true, data: settings } satisfies RuntimeResponse);
+            const effectiveKey = await resolveEffectiveGeminiKey(settings);
+            sendResponse({
+              ok: true,
+              data: sanitizeSettingsForUi(settings, Boolean(effectiveKey)),
+            } satisfies RuntimeResponse);
             return;
           }
 
           case 'UPDATE_SETTINGS': {
-            const updated = await repo.updateSettings(req.patch);
-            sendResponse({ ok: true, data: updated } satisfies RuntimeResponse);
+            // Disallow setting raw geminiApiKey via generic UPDATE_SETTINGS; use SET_GEMINI_API_KEY
+            const { geminiApiKey: _ignoredKey, hasGeminiApiKey: _ignoredFlag, ...safePatch } = req.patch;
+            if (safePatch.persistGeminiKeyLocally === false) {
+              // Move any previously persisted key out of IndexedDB if user switches to session-only
+              const cur = await repo.getSettings();
+              if (cur.geminiApiKey?.trim()) {
+                await setSessionGeminiKey(cur.geminiApiKey.trim());
+              }
+              (safePatch as Partial<RewindSettings>).geminiApiKey = undefined;
+            }
+            const updated = await repo.updateSettings(safePatch);
+            const effectiveKey = await resolveEffectiveGeminiKey(updated);
+            sendResponse({
+              ok: true,
+              data: sanitizeSettingsForUi(updated, Boolean(effectiveKey)),
+            } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'SET_GEMINI_API_KEY': {
+            const key = req.apiKey.trim();
+            if (!key) {
+              await setSessionGeminiKey(undefined);
+              const updated = await repo.updateSettings({
+                geminiApiKey: undefined,
+                persistGeminiKeyLocally: false,
+                aiMode: 'local_extractive',
+              });
+              sendResponse({
+                ok: true,
+                data: sanitizeSettingsForUi(updated, false),
+              } satisfies RuntimeResponse);
+              return;
+            }
+            await setSessionGeminiKey(key);
+            const cur = await repo.getSettings();
+            const updated = await repo.updateSettings({
+              persistGeminiKeyLocally: req.persistLocally,
+              geminiApiKey: req.persistLocally ? key : undefined,
+              aiMode: cur.cloudOptInConfirmed ? 'cloud_gemini' : cur.aiMode,
+            });
+            sendResponse({
+              ok: true,
+              data: sanitizeSettingsForUi(updated, true),
+            } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'CLEAR_GEMINI_API_KEY': {
+            await setSessionGeminiKey(undefined);
+            const updated = await repo.updateSettings({
+              geminiApiKey: undefined,
+              aiMode: 'local_extractive',
+            });
+            sendResponse({
+              ok: true,
+              data: sanitizeSettingsForUi(updated, false),
+            } satisfies RuntimeResponse);
             return;
           }
 
@@ -344,6 +473,9 @@ export default defineBackground(() => {
 
           case 'CLEAR_ALL_DATA': {
             await repo.clearAllData(req.resetSettings);
+            if (req.resetSettings) {
+              await setSessionGeminiKey(undefined);
+            }
             vectorCache.invalidate();
             sendResponse({ ok: true, data: true } satisfies RuntimeResponse);
             return;
@@ -452,14 +584,15 @@ export default defineBackground(() => {
             });
 
             const effectiveMode = req.modeOverride ?? settings.aiMode;
+            const effectiveApiKey = await resolveEffectiveGeminiKey(settings);
             const useGemini =
               effectiveMode === 'cloud_gemini' &&
               settings.cloudOptInConfirmed &&
-              Boolean(settings.geminiApiKey?.trim());
+              Boolean(effectiveApiKey);
 
             const generated = useGemini
               ? await generateGeminiGroundedAnswer({
-                  apiKey: settings.geminiApiKey!,
+                  apiKey: effectiveApiKey!,
                   model: settings.geminiModel,
                   question: req.question,
                   retrievedResults: searchRes.results,

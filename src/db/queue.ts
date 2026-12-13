@@ -12,6 +12,7 @@ export interface QueueProcessorOptions {
   staleLockMs?: number;
   baseBackoffMs?: number;
   maxQueueDepth?: number;
+  nowFn?: () => number;
 }
 
 /**
@@ -25,6 +26,7 @@ export class DurableIndexingQueue {
   private readonly staleLockMs: number;
   private readonly baseBackoffMs: number;
   private readonly maxQueueDepth: number;
+  private readonly now: () => number;
   private activeCount = 0;
   private draining = false;
 
@@ -38,13 +40,14 @@ export class DurableIndexingQueue {
     this.staleLockMs = options.staleLockMs ?? 45_000;
     this.baseBackoffMs = options.baseBackoffMs ?? 2_000;
     this.maxQueueDepth = options.maxQueueDepth ?? 500;
+    this.now = options.nowFn ?? (() => Date.now());
   }
 
   /**
    * Recovers jobs that were stuck in 'processing' when the MV3 service worker
    * was terminated or the browser restarted.
    */
-  async recoverInterruptedJobs(now = Date.now()): Promise<number> {
+  async recoverInterruptedJobs(now = this.now()): Promise<number> {
     const staleThreshold = now - this.staleLockMs;
     const stuck = await this.db.indexingJobs
       .where('status')
@@ -85,7 +88,7 @@ export class DurableIndexingQueue {
       await this.db.indexingJobs.update(job.id, {
         status: 'cancelled',
         lastError: 'Cancelled due to queue backpressure limit',
-        updatedAt: Date.now(),
+        updatedAt: this.now(),
       });
     }
     return excess.length;
@@ -110,7 +113,7 @@ export class DurableIndexingQueue {
       await this.enforceBackpressure();
 
       while (processed < maxJobsPerRun) {
-        const now = Date.now();
+        const now = this.now();
         const slots = Math.max(0, this.concurrency - this.activeCount);
         if (slots === 0) break;
 
@@ -146,7 +149,7 @@ export class DurableIndexingQueue {
   }
 
   private async runSingleJob(job: IndexingJobRecord): Promise<boolean> {
-    const now = Date.now();
+    const now = this.now();
 
     // Claim job atomically
     const claimed = await this.db.transaction('rw', this.db.indexingJobs, async () => {
@@ -169,7 +172,7 @@ export class DurableIndexingQueue {
         await this.db.indexingJobs.update(job.id, {
           status: 'cancelled',
           lastError: 'Source document deleted',
-          updatedAt: Date.now(),
+          updatedAt: this.now(),
         });
         return false;
       }
@@ -182,7 +185,7 @@ export class DurableIndexingQueue {
       if (chunks.length === 0) {
         await this.db.indexingJobs.update(job.id, {
           status: 'completed',
-          updatedAt: Date.now(),
+          updatedAt: this.now(),
         });
         return true;
       }
@@ -195,7 +198,7 @@ export class DurableIndexingQueue {
       if (!stillExists || currentJob?.status === 'cancelled') {
         await this.db.indexingJobs.update(job.id, {
           status: 'cancelled',
-          updatedAt: Date.now(),
+          updatedAt: this.now(),
         });
         return false;
       }
@@ -214,7 +217,7 @@ export class DurableIndexingQueue {
         status: 'completed',
         lockedAt: undefined,
         lastError: undefined,
-        updatedAt: Date.now(),
+        updatedAt: this.now(),
       });
       return true;
     } catch (err) {
@@ -228,16 +231,17 @@ export class DurableIndexingQueue {
           status: 'failed',
           lockedAt: undefined,
           lastError: message.slice(0, 500),
-          updatedAt: Date.now(),
+          updatedAt: this.now(),
         });
       } else {
         const delayMs = this.baseBackoffMs * Math.pow(2, Math.max(0, attempts - 1));
+        const failNow = this.now();
         await this.db.indexingJobs.update(job.id, {
           status: 'queued',
           lockedAt: undefined,
-          nextRunAt: Date.now() + delayMs,
+          nextRunAt: failNow + delayMs,
           lastError: message.slice(0, 500),
-          updatedAt: Date.now(),
+          updatedAt: failNow,
         });
       }
       return false;

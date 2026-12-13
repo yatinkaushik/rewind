@@ -29,9 +29,12 @@ export interface CapturePagePayload {
 
 export type RuntimeRequest =
   | { type: 'PING' }
+  | { type: 'GET_RECORDING_STATE' }
   | { type: 'CAPTURE_PAGE'; payload: CapturePagePayload }
   | { type: 'GET_SETTINGS' }
   | { type: 'UPDATE_SETTINGS'; patch: Partial<Omit<RewindSettings, 'id'>> }
+  | { type: 'SET_GEMINI_API_KEY'; apiKey: string; persistLocally: boolean }
+  | { type: 'CLEAR_GEMINI_API_KEY' }
   | { type: 'TOGGLE_SITE_RECORDING'; domain: string; enabled: boolean }
   | { type: 'ADD_BLOCKED_DOMAIN'; domain: string }
   | { type: 'REMOVE_BLOCKED_DOMAIN'; domain: string }
@@ -67,9 +70,12 @@ export interface RuntimeResponse<T = unknown> {
 
 const VALID_TYPES = new Set<string>([
   'PING',
+  'GET_RECORDING_STATE',
   'CAPTURE_PAGE',
   'GET_SETTINGS',
   'UPDATE_SETTINGS',
+  'SET_GEMINI_API_KEY',
+  'CLEAR_GEMINI_API_KEY',
   'TOGGLE_SITE_RECORDING',
   'ADD_BLOCKED_DOMAIN',
   'REMOVE_BLOCKED_DOMAIN',
@@ -97,6 +103,44 @@ const MAX_TEXT_CHARS = 250_000;
 const MAX_URL_CHARS = 4_096;
 const MAX_QUERY_CHARS = 2_000;
 
+const CONTENT_SCRIPT_ALLOWED_TYPES = new Set<RuntimeRequest['type']>([
+  'CAPTURE_PAGE',
+  'GET_RECORDING_STATE',
+]);
+
+/**
+ * Enforces cross-context privilege boundaries:
+ * - Rejects messages from other extensions (sender.id !== runtimeId).
+ * - Content scripts (sender.url on http/https or non-extension origin) can ONLY invoke CAPTURE_PAGE and GET_RECORDING_STATE.
+ * - Extension pages (sidepanel, onboarding, options, offscreen — even when opened in a tab with sender.tab set)
+ *   must originate from chrome-extension://<runtimeId>/ to access privileged endpoints.
+ */
+export function isAuthorizedSenderForRequest(
+  reqType: RuntimeRequest['type'],
+  sender: { id?: string; tab?: unknown; url?: string; origin?: string },
+  runtimeId: string,
+): boolean {
+  if (!sender || sender.id !== runtimeId) {
+    return false;
+  }
+  const extPrefix = `chrome-extension://${runtimeId}/`;
+  const isExtensionUrl =
+    typeof sender.url === 'string' && sender.url.startsWith(extPrefix);
+  const isExtensionOrigin =
+    typeof sender.origin === 'string' && sender.origin === `chrome-extension://${runtimeId}`;
+
+  if (isExtensionUrl || (isExtensionOrigin && !sender.url)) {
+    return true;
+  }
+
+  // Fallback for background/service-worker internal sends with neither tab nor external url
+  if (!sender.tab && !sender.url && !sender.origin) {
+    return true;
+  }
+
+  return CONTENT_SCRIPT_ALLOWED_TYPES.has(reqType);
+}
+
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -111,6 +155,7 @@ export function validateRuntimeRequest(raw: unknown): RuntimeRequest | null {
 
   switch (raw.type) {
     case 'PING':
+    case 'GET_RECORDING_STATE':
     case 'GET_SETTINGS':
     case 'GET_BLOCKED_DOMAINS':
     case 'EXPORT_DATA':
@@ -119,7 +164,17 @@ export function validateRuntimeRequest(raw: unknown): RuntimeRequest | null {
     case 'WARMUP_EMBEDDINGS':
     case 'LIST_CONVERSATIONS':
     case 'TRIGGER_QUEUE_PROCESSING':
+    case 'CLEAR_GEMINI_API_KEY':
       return { type: raw.type } as RuntimeRequest;
+
+    case 'SET_GEMINI_API_KEY': {
+      if (typeof raw.apiKey !== 'string' || raw.apiKey.trim().length > 512) return null;
+      return {
+        type: 'SET_GEMINI_API_KEY',
+        apiKey: raw.apiKey.trim(),
+        persistLocally: Boolean(raw.persistLocally),
+      };
+    }
 
     case 'CAPTURE_PAGE': {
       if (!isPlainObject(raw.payload)) return null;

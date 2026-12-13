@@ -189,7 +189,9 @@ test.describe('Rewind Chrome MV3 Extension E2E', () => {
       const searchInput = sidePanel.getByLabel('Search browsing memories');
       await searchInput.fill('black jacket under 2000 rupees');
       await sidePanel.getByRole('main').getByRole('button', { name: 'Search', exact: true }).click();
-      await expect(sidePanel.getByText('Black Denim Jacket — Winter Store')).toBeVisible({ timeout: 10_000 });
+      await expect(
+        sidePanel.getByRole('heading', { name: 'Black Denim Jacket — Winter Store' }),
+      ).toBeVisible({ timeout: 10_000 });
 
       // 6. Test Ask AI (local extractive mode)
       await sidePanel.getByRole('button', { name: 'Ask AI' }).click();

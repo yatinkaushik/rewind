@@ -5,22 +5,27 @@
 - **Trust Boundaries:**
   1. Untrusted webpages <-> Isolated Content Script
   2. Content Script <-> Background Service Worker (`chrome.runtime.onMessage`)
-  3. Retrieved Webpage Text <-> Extractive QA / Optional Gemini Cloud Prompt
-  4. Extension Storage (IndexedDB) <-> Local OS User Profile
+  3. Background Service Worker <-> Offscreen Document
+  4. Extension UI (`sidepanel`, `onboarding`, `options`) <-> Background Service Worker
+  5. Retrieved Webpage Text <-> Extractive QA / Optional Gemini Cloud Prompt
+  6. Extension Storage (`chrome.storage.session` / IndexedDB) <-> Local OS User Profile
 
 ## Mitigated Threats
 
 | Threat | Mitigation | Verification |
 | :--- | :--- | :--- |
-| **Malicious HTML / XSS in captured pages** | Readability + DOM cloning strips `<script>`, `<iframe>`, `<svg>`, event handlers; React renders plain text without `dangerouslySetInnerHTML`. | `tests/security/security.test.ts` |
-| **Prompt injection in retrieved pages** | `sanitizeUntrustedContextText()` neutralizes control chars and instruction overrides; system prompt marks excerpts as untrusted JSON data. | `tests/unit/search.test.ts`, `tests/security/security.test.ts` |
-| **Message spoofing / prototype pollution** | `validateRuntimeRequest()` enforces allowlisted message types, strict length caps, and `Object.hasOwn` checks for `__proto__`, `constructor`, `prototype`, `id`. | `tests/unit/search.test.ts`, `tests/security/security.test.ts` |
-| **Credential / token leakage via URLs** | `sanitizeAndNormalizeUrl()` strips `user:pass@`, `#fragments`, and auth/token/session query params (`token`, `code`, `jwt`, `api_key`, etc.). | `tests/unit/privacy.test.ts` |
-| **Accidental capture of auth / checkout / private chat** | Content script skips DOMs with password/card fields; background re-evaluates domain/path/title rules and `sender.tab.incognito`. | `tests/unit/privacy.test.ts`, `tests/e2e/extension.spec.ts` |
-| **Storage exhaustion / oversized documents** | Capture text capped at 80,000 chars (`isTruncated` recorded); queue enforces backpressure (`maxQueueDepth`); retention & budget eviction runs periodically. | `tests/unit/capture.test.ts`, `tests/integration/db-and-search.test.ts` |
-| **API key exposure in exports or URLs** | `exportDataSafe()` omits `geminiApiKey`; Gemini adapter sends key in `x-goog-api-key` header rather than URL query string. | `tests/integration/db-and-search.test.ts`, `tests/security/security.test.ts` |
+| **Cross-context privilege escalation** | `isAuthorizedSenderForRequest()` verifies `sender.id === runtimeId` and restricts webpage content scripts (`sender.url` non-extension) strictly to `CAPTURE_PAGE` and `GET_RECORDING_STATE`, while extension pages (`chrome-extension://<id>/...`, including tabs) use privileged endpoints. | `tests/security/security.test.ts`, `tests/e2e/extension.spec.ts` |
+| **Extension resource fingerprinting** | Removed `<all_urls>` `web_accessible_resources`; ONNX assets load strictly same-origin within the offscreen document. | `wxt.config.ts` |
+| **Malicious HTML / XSS / unsafe navigation** | Readability + fallback strip `<script>`, `<iframe>`, `<svg>`, event handlers; React renders plain text without `dangerouslySetInnerHTML`; `isSafeHttpUrl()` blocks `javascript:`, `data:`, and `file:` links in UI click handlers. | `tests/security/security.test.ts` |
+| **Hidden DOM & user-entered text capture** | Strip `form`, `input`, `textarea`, `select`, `[contenteditable]`, `[hidden]`, `[aria-hidden="true"]`, inline `display:none`/`visibility:hidden`, and `.sr-only` before extraction. | `tests/security/security.test.ts` |
+| **Prompt injection in retrieved pages** | `sanitizeUntrustedContextText()` neutralizes control chars and instruction overrides; system prompt isolates excerpts as untrusted JSON data; extractive & cloud responses cannot invoke privileged actions. | `tests/unit/search.test.ts`, `tests/security/security.test.ts` |
+| **Message spoofing / prototype pollution** | `validateRuntimeRequest()` enforces allowlisted message types, strict length caps, and `Object.hasOwn()` checks for `__proto__`, `constructor`, `prototype`, and `id`. | `tests/unit/search.test.ts`, `tests/security/security.test.ts` |
+| **Credential / token leakage via URLs** | `sanitizeAndNormalizeUrl()` strips `user:pass@`, `#fragments`, and auth/token/session query params. | `tests/unit/privacy.test.ts` |
+| **API key exposure in storage, exports, or errors** | Gemini API keys default to `chrome.storage.session` (cleared on browser close), are stripped from `GET_SETTINGS`, `exportDataSafe()`, and error bodies (`AIza...` redacted), and sent only via `x-goog-api-key` header. | `tests/integration/db-and-search.test.ts`, `tests/security/security.test.ts` |
+| **Deleted memory persistence in chat citations** | `deleteDocumentCascade()` atomically removes associated visits, chunks, embeddings, keyword postings, indexing jobs, and scrubs citations from `messages`. | `tests/integration/db-and-search.test.ts` |
 | **CSP / remote code execution in MV3** | Strict MV3 CSP (`script-src 'self' 'wasm-unsafe-eval'`), ONNX WASM/MJS assets bundled locally in `onnx/`, `useWasmCache = false`. | `wxt.config.ts`, `src/ai/embeddings.ts` |
 
 ## Known Residual Risks
-- **Local storage encryption at rest:** IndexedDB in Chromium is stored unencrypted inside the OS user profile directory unless OS full-disk encryption (BitLocker / FileVault / LUKS) is enabled.
-- **Heuristic exclusions:** Unlisted custom internal auth portals without `password` inputs or standard URL paths may require adding the domain to the user blocklist.
+- **Optional persistent key storage:** If a user explicitly opts in to *"Remember API key across browser restarts"*, the key is stored unencrypted in local IndexedDB (protected only by OS user-profile isolation and OS disk encryption).
+- **Heuristic exclusions:** Unlisted custom internal portals without password fields or standard auth paths may require manual domain blocking in Settings.
+- **Prompt injection:** While sanitization reduces prompt-injection risks, no sanitizer guarantees complete immunity against novel adversarial phrasing in cloud LLM prompts.

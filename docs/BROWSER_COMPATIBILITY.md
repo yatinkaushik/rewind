@@ -1,15 +1,18 @@
 # Browser Compatibility Matrix
 
-| Browser | Test Method | Service Worker | Side Panel API | Offscreen API | Status |
-| :--- | :--- | :---: | :---: | :---: | :--- |
-| **Playwright Chromium (v159)** | Automated isolated profile E2E (`tests/e2e/extension.spec.ts`) + cross-browser check | Verified | Verified (`chrome.sidePanel` present) | Verified (`chrome.offscreen` present; `Xenova/all-MiniLM-L6-v2` reached 50% download in 60s check) | **Verified** |
-| **Microsoft Edge** | Automated isolated profile load (`msedge.exe`) | Verified | Verified (`chrome.sidePanel` present) | Verified (`chrome.offscreen` present) | **Load & APIs Verified** |
-| **Brave Browser** | Automated isolated profile load (`brave.exe`) | Verified | Verified (`chrome.sidePanel` present) | Verified (`chrome.offscreen` present) | **Load & APIs Verified** |
-| **Google Chrome (branded desktop)** | Installed on host; not tested via `--load-extension` in headless automation | Expected compatible | Expected compatible | Expected compatible | **Manual Verification Recommended** |
+| Browser | Test Scope | Service Worker | Side Panel API | Offscreen & Capture | Privacy Exclusions | Status |
+| :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| **Playwright Chromium (v159)** | Full automated E2E + Real `all-MiniLM-L6-v2` WASM & WebGPU + Offline Cache + Restart recovery + 320–500px UI | Verified | API present; `sidepanel.html` surface tested | Verified | Verified | **Fully Verified** |
+| **Microsoft Edge (`Edg/159`)** | Isolated profile E2E (`scripts/verify-cross-browser-and-ui.mjs`): onboarding, capture, `/login` exclusion, search | Verified | API present; `sidepanel.html` surface tested | Verified | Verified | **Automated Capture & Search Verified** |
+| **Brave Browser** | Isolated profile E2E (`scripts/verify-cross-browser-and-ui.mjs`): onboarding, capture, `/login` exclusion, search | Verified | API present; `sidepanel.html` surface tested | Verified | Verified | **Automated Capture & Search Verified** |
+| **Google Chrome (Desktop)** | Installed on host; CLI `--load-extension` blocked by branded Chrome policy (`Timeout waiting for serviceworker`) | Requires manual load | Requires manual check | Requires manual check | Requires manual check | **Manual Verification Required** |
 
-## Manual Verification Checklist (Chrome / Edge / Brave)
-1. Load `.output/chrome-mv3` via **Load unpacked** in `chrome://extensions`, `edge://extensions`, or `brave://extensions`.
-2. Verify the Onboarding tab opens automatically on install.
-3. Complete onboarding, click the toolbar icon (or `Alt+Shift+R`) to confirm the native browser side panel opens.
-4. Visit an eligible article and confirm it appears in **Timeline**; visit a login page or `mail.google.com` and confirm it is excluded.
-5. Open **Settings** -> **Initialize / Warm Up Local Embedding Model** and confirm status reaches `Ready (Xenova/all-MiniLM-L6-v2)`.
+## What Automated Tests Do vs. Do Not Cover
+- **Covered automatically:** Extension installation, service worker startup, onboarding consent gating, content capture, SPA route tracking, password/sensitive-path exclusions, real local embedding inference, offline search, memory deletion, and browser restart recovery.
+- **Requires manual verification:** Opening the native browser side panel frame via the toolbar icon or `Alt+Shift+R`, optional `history` permission prompt dialog, and loading unpacked in branded Google Chrome via `chrome://extensions`.
+
+## Manual Verification Checklist
+1. Open `chrome://extensions`, `edge://extensions`, or `brave://extensions`, enable **Developer mode**, click **Load unpacked**, and select `.output/chrome-mv3`.
+2. Complete the Onboarding tab, then click the toolbar icon or press `Alt+Shift+R` to verify the native side panel opens.
+3. Visit an eligible article and a login page; confirm only the article appears in **Timeline**.
+4. Test **Settings -> Import History** to verify the optional `history` permission prompt works cleanly.

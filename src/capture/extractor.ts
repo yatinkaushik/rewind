@@ -24,12 +24,21 @@ const NOISE_SELECTORS = [
   'textarea',
   'select',
   'button',
+  '[contenteditable]',
+  '[contenteditable="true"]',
+  '[contenteditable="plaintext-only"]',
   '[role="navigation"]',
   '[role="banner"]',
   '[role="complementary"]',
   '[role="dialog"]',
   '[aria-hidden="true"]',
   '[hidden]',
+  '[style*="display:none"]',
+  '[style*="display: none"]',
+  '[style*="visibility:hidden"]',
+  '[style*="visibility: hidden"]',
+  '.sr-only',
+  '.visually-hidden',
   '.cookie-banner',
   '.cookie-consent',
   '#cookie-banner',
@@ -224,9 +233,11 @@ export function extractPageContent(
 
   try {
     const readabilityClone = doc.cloneNode(true) as Document;
-    // Remove forms/inputs before Readability as well
-    for (const formEl of readabilityClone.querySelectorAll('form, input, textarea, select')) {
-      formEl.remove();
+    // Remove forms, editable user areas, and hidden DOM elements before Readability
+    for (const el of readabilityClone.querySelectorAll(
+      'form, input, textarea, select, [contenteditable], [hidden], [aria-hidden="true"], [style*="display:none"], [style*="display: none"], [style*="visibility:hidden"], [style*="visibility: hidden"], .sr-only, .visually-hidden',
+    )) {
+      el.remove();
     }
     const readerable = isProbablyReaderable(readabilityClone, { minContentLength: 140 });
     const parsed = new Readability(readabilityClone, { charThreshold: 120 }).parse();

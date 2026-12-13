@@ -10,7 +10,12 @@ const engine = new LocalEmbeddingEngine({
   },
 });
 
-chrome.runtime.onMessage.addListener((raw, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((raw, sender, sendResponse) => {
+  // Reject messages from webpages/content scripts or foreign extensions
+  if (sender.id !== chrome.runtime.id || sender.tab) {
+    return false;
+  }
+
   // Only handle messages explicitly meant for offscreen inference
   if (
     !raw ||

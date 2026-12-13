@@ -87,6 +87,7 @@ describe('Database, Queue, and Hybrid Retrieval Integration', () => {
   });
 
   it('recovers interrupted indexing jobs, retries with backoff, and cancels deleted docs', async () => {
+    let clock = 10_000_000;
     const up = await repo.upsertCapturedPage({
       normalizedUrl: 'https://kubernetes.io/docs/networking',
       domain: 'kubernetes.io',
@@ -95,12 +96,13 @@ describe('Database, Queue, and Hybrid Retrieval Integration', () => {
       text: 'Kubernetes pod networking with Calico CNI and kube-proxy.',
       originalCharCount: 57,
       isTruncated: false,
+      visitedAt: clock,
     });
 
     // Simulate interrupted service worker leaving job stuck in 'processing'
     await db.indexingJobs.update(up.enqueuedJobId!, {
       status: 'processing',
-      lockedAt: Date.now() - 120_000,
+      lockedAt: clock - 120_000,
       attempts: 1,
     });
 
@@ -118,14 +120,21 @@ describe('Database, Queue, and Hybrid Retrieval Integration', () => {
           vectors: chunks.map((c) => deterministicTestEmbed(c.text)),
         };
       },
-      { staleLockMs: 30_000, baseBackoffMs: 1 },
+      { staleLockMs: 30_000, baseBackoffMs: 2_000, nowFn: () => clock },
     );
 
-    // First run recovers stale job and hits transient failure -> requeued with backoff
+    // First run recovers stale job and hits transient failure -> requeued with 4s backoff (2_000 * 2^(2-1))
     const run1 = await queue.processAvailableJobs(10);
     expect(run1.failed).toBe(1);
+    expect(run1.succeeded).toBe(0);
 
-    await new Promise((r) => setTimeout(r, 35));
+    // Before backoff expires, job must remain queued and NOT run
+    clock += 1_000;
+    const runBeforeBackoff = await queue.processAvailableJobs(10);
+    expect(runBeforeBackoff.processed).toBe(0);
+
+    // Advance deterministic clock past backoff window
+    clock += 5_000;
 
     // Second run succeeds and marks document fully_indexed
     const run2 = await queue.processAvailableJobs(10);
@@ -230,5 +239,67 @@ describe('Database, Queue, and Hybrid Retrieval Integration', () => {
     const cleanup = await repo.enforceRetentionAndBudget();
     expect(cleanup.deletedCount).toBe(1);
     expect(await db.documents.count()).toBe(1);
+  });
+
+  it('scrubs deleted memory citations from conversations and prevents resurrection during concurrent indexing', async () => {
+    const up = await repo.upsertCapturedPage({
+      normalizedUrl: 'https://docs.example.com/ephemeral-page',
+      domain: 'docs.example.com',
+      title: 'Ephemeral Research Note',
+      description: 'Note',
+      text: 'Detailed content about ephemeral research that will be deleted mid-indexing.',
+      originalCharCount: 75,
+      isTruncated: false,
+    });
+
+    // Save a conversation message citing this document
+    await repo.saveConversationTurn(
+      'conv_1',
+      'What did I read?',
+      {
+        id: 'm1',
+        conversationId: 'conv_1',
+        role: 'user',
+        content: 'What did I read?',
+        mode: 'local_extractive',
+        citations: [],
+        createdAt: 1000,
+      },
+      {
+        id: 'm2',
+        conversationId: 'conv_1',
+        role: 'assistant',
+        content: 'You read Ephemeral Research Note [1].',
+        mode: 'local_extractive',
+        citations: [
+          {
+            documentId: up.documentId,
+            url: 'https://docs.example.com/ephemeral-page',
+            title: 'Ephemeral Research Note',
+            domain: 'docs.example.com',
+            snippet: 'Detailed content...',
+            visitedAt: 900,
+          },
+        ],
+        createdAt: 1001,
+      },
+    );
+
+    // Delete the document WHILE the embedding handler is running mid-flight
+    const queue = new DurableIndexingQueue(db, repo, async (_docId, chunks) => {
+      await repo.deleteDocumentCascade(up.documentId);
+      return {
+        model: 'test-minilm',
+        vectors: chunks.map((c) => deterministicTestEmbed(c.text)),
+      };
+    });
+
+    await queue.processAvailableJobs(10);
+
+    // Deleted document must NOT reappear, and conversation citation must be scrubbed
+    expect(await db.documents.get(up.documentId)).toBeUndefined();
+    expect(await db.embeddings.where('documentId').equals(up.documentId).count()).toBe(0);
+    const msgs = await repo.getConversationMessages('conv_1');
+    expect(msgs[1]?.citations).toHaveLength(0);
   });
 });

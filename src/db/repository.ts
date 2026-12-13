@@ -398,6 +398,7 @@ export class RewindRepository {
         this.db.embeddings,
         this.db.keywordIndex,
         this.db.indexingJobs,
+        this.db.messages,
       ],
       async () => {
         const existing = await this.db.documents.get(documentId);
@@ -409,6 +410,13 @@ export class RewindRepository {
         await this.db.embeddings.where('documentId').equals(documentId).delete();
         await this.db.keywordIndex.where('documentId').equals(documentId).delete();
         await this.db.indexingJobs.where('documentId').equals(documentId).delete();
+
+        // Scrub deleted memory citations from stored conversation messages
+        await this.db.messages
+          .filter((m) => m.citations.some((c) => c.documentId === documentId))
+          .modify((msg) => {
+            msg.citations = msg.citations.filter((c) => c.documentId !== documentId);
+          });
         return true;
       },
     );

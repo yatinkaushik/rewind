@@ -41,6 +41,7 @@ interface RewindState {
   usedSemantic: boolean;
   isSearching: boolean;
   searchError: string | null;
+  searchSeq: number;
 
   // Ask AI state
   conversations: ConversationRecord[];
@@ -61,6 +62,8 @@ interface RewindState {
   refreshActiveTabDomain: () => Promise<void>;
   refreshStatsAndModel: () => Promise<void>;
   updateSettings: (patch: Partial<Omit<RewindSettings, 'id'>>) => Promise<void>;
+  setGeminiApiKey: (apiKey: string, persistLocally: boolean) => Promise<void>;
+  clearGeminiApiKey: () => Promise<void>;
   toggleSiteRecording: (domain: string, enabled: boolean) => Promise<void>;
   addBlockedDomain: (domain: string) => Promise<void>;
   removeBlockedDomain: (domain: string) => Promise<void>;
@@ -95,6 +98,7 @@ export const useRewindStore = create<RewindState>((set, get) => ({
   usedSemantic: false,
   isSearching: false,
   searchError: null,
+  searchSeq: 0,
 
   conversations: [],
   activeConversationId: null,
@@ -110,6 +114,27 @@ export const useRewindStore = create<RewindState>((set, get) => ({
   setActiveTab: (tab) => set({ activeTab: tab }),
 
   bootstrap: async () => {
+    if (
+      typeof chrome !== 'undefined' &&
+      chrome.runtime?.onMessage &&
+      !(globalThis as { __rewindStatusListenerBound?: boolean }).__rewindStatusListenerBound
+    ) {
+      (globalThis as { __rewindStatusListenerBound?: boolean }).__rewindStatusListenerBound = true;
+      chrome.runtime.onMessage.addListener((msg: unknown) => {
+        if (
+          msg &&
+          typeof msg === 'object' &&
+          (msg as { type?: string }).type === 'OFFSCREEN_MODEL_STATUS'
+        ) {
+          const status = (msg as { status?: ModelStatus }).status;
+          if (status) {
+            set({ modelStatus: status });
+          }
+        }
+        return false;
+      });
+    }
+
     try {
       const [settings, modelStatus, storageStats, blockedDomains, conversations] = await Promise.all([
         sendRuntimeMessage<RewindSettings>({ type: 'GET_SETTINGS' }),
@@ -166,6 +191,22 @@ export const useRewindStore = create<RewindState>((set, get) => ({
     set({ settings: updated });
   },
 
+  setGeminiApiKey: async (apiKey, persistLocally) => {
+    const updated = await sendRuntimeMessage<RewindSettings>({
+      type: 'SET_GEMINI_API_KEY',
+      apiKey,
+      persistLocally,
+    });
+    set({ settings: updated });
+  },
+
+  clearGeminiApiKey: async () => {
+    const updated = await sendRuntimeMessage<RewindSettings>({
+      type: 'CLEAR_GEMINI_API_KEY',
+    });
+    set({ settings: updated });
+  },
+
   toggleSiteRecording: async (domain, enabled) => {
     const updated = await sendRuntimeMessage<RewindSettings>({
       type: 'TOGGLE_SITE_RECORDING',
@@ -201,11 +242,18 @@ export const useRewindStore = create<RewindState>((set, get) => ({
       set({ searchQuery: queryOverride });
     }
     if (!query && !filters.domain && !filters.category && !filters.dateFrom) {
-      set({ searchResults: [], searchError: null, searchDurationMs: null });
+      set((s) => ({
+        searchSeq: s.searchSeq + 1,
+        searchResults: [],
+        searchError: null,
+        searchDurationMs: null,
+        isSearching: false,
+      }));
       return;
     }
 
-    set({ isSearching: true, searchError: null });
+    const requestSeq = get().searchSeq + 1;
+    set({ searchSeq: requestSeq, isSearching: true, searchError: null });
     try {
       const res = await sendRuntimeMessage<SearchResponsePayload>({
         type: 'SEARCH_MEMORIES',
@@ -213,6 +261,8 @@ export const useRewindStore = create<RewindState>((set, get) => ({
         filters,
         limit: 25,
       });
+      // Ignore stale responses if user triggered a newer search while awaiting
+      if (get().searchSeq !== requestSeq) return;
       set({
         searchResults: res.results,
         interpretedFilters: res.interpretedFilters,
@@ -221,6 +271,7 @@ export const useRewindStore = create<RewindState>((set, get) => ({
         isSearching: false,
       });
     } catch (err) {
+      if (get().searchSeq !== requestSeq) return;
       set({
         isSearching: false,
         searchError: err instanceof Error ? err.message : 'Search failed.',

@@ -143,7 +143,7 @@ export async function executeHybridSearch(
     semanticHits = await searchSemanticVectors(db, queryVector, {
       candidateDocIds: filterSet,
       cache: options.vectorCache,
-      minScore: 0.12,
+      minScore: 0.22,
     });
     usedSemantic = semanticHits.length > 0;
   }

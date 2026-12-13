@@ -28,6 +28,7 @@ export const DEFAULT_SETTINGS: RewindSettings = {
   theme: 'system',
   aiMode: 'local_extractive',
   cloudOptInConfirmed: false,
+  persistGeminiKeyLocally: false,
   geminiModel: 'gemini-2.5-flash',
   embeddingModel: 'Xenova/all-MiniLM-L6-v2',
   perSiteDisabledDomains: [],

@@ -9,6 +9,7 @@ import {
   X,
 } from 'lucide-react';
 import { cn } from '@/lib/cn';
+import { isSafeHttpUrl } from '@/lib/url-guard';
 import { useRewindStore } from '@/state/useRewindStore';
 import type { IndexingStatus, PageCategory } from '@/types/domain';
 
@@ -96,11 +97,13 @@ export const SearchView: React.FC = () => {
     usedSemantic,
     isSearching,
     searchError,
+    modelStatus,
     setSearchQuery,
     setSearchFilters,
     runSearch,
     deleteDocument,
     setActiveTab,
+    warmupEmbeddings,
   } = useRewindStore();
 
   const [showFilters, setShowFilters] = useState(false);
@@ -112,6 +115,7 @@ export const SearchView: React.FC = () => {
   }, [searchResults]);
 
   const openUrl = (url: string) => {
+    if (!isSafeHttpUrl(url)) return;
     if (typeof chrome !== 'undefined' && chrome.tabs?.create) {
       void chrome.tabs.create({ url });
     } else {
@@ -290,6 +294,26 @@ export const SearchView: React.FC = () => {
                 </button>
               )}
             </div>
+          </div>
+        )}
+        {modelStatus && modelStatus.state !== 'ready' && (
+          <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-[var(--rw-text-muted)]">
+            <span className="truncate">
+              {modelStatus.state === 'loading'
+                ? modelStatus.message
+                : modelStatus.state === 'fallback_keyword'
+                  ? 'Keyword mode active (semantic model unavailable)'
+                  : 'Keyword search active · Semantic AI initializes on demand'}
+            </span>
+            {modelStatus.state === 'idle' && (
+              <button
+                type="button"
+                onClick={() => void warmupEmbeddings()}
+                className="shrink-0 underline hover:text-[var(--rw-text)] cursor-pointer"
+              >
+                Enable AI
+              </button>
+            )}
           </div>
         )}
       </div>

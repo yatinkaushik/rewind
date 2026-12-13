@@ -1,14 +1,28 @@
 import { defineConfig, type WxtViteConfig } from 'wxt';
 import tailwindcss from '@tailwindcss/vite';
 
+function pruneDuplicateOrtWasmPlugin() {
+  return {
+    name: 'prune-duplicate-ort-wasm',
+    generateBundle(_options: unknown, bundle: Record<string, { fileName?: string }>) {
+      for (const key of Object.keys(bundle)) {
+        if (key.startsWith('assets/ort-wasm') && key.endsWith('.wasm')) {
+          delete bundle[key];
+        }
+      }
+    },
+  };
+}
+
 export default defineConfig({
   srcDir: 'src',
   modules: ['@wxt-dev/module-react'],
   vite: () =>
     ({
-      plugins: [tailwindcss()],
+      plugins: [tailwindcss(), pruneDuplicateOrtWasmPlugin()],
       build: {
         target: 'esnext',
+        sourcemap: false,
       },
     }) as WxtViteConfig,
   manifest: {
@@ -16,7 +30,7 @@ export default defineConfig({
     short_name: 'Rewind',
     description:
       'Never lose anything you find online. Privacy-first, local-first AI search and conversational memory for your browsing.',
-    version: '0.1.0',
+    version: '0.2.0',
     permissions: ['storage', 'unlimitedStorage', 'sidePanel', 'offscreen', 'tabs', 'alarms'],
     optional_permissions: ['history'],
     host_permissions: ['http://*/*', 'https://*/*'],
@@ -47,11 +61,5 @@ export default defineConfig({
     content_security_policy: {
       extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'",
     },
-    web_accessible_resources: [
-      {
-        resources: ['onnx/*'],
-        matches: ['<all_urls>'],
-      },
-    ],
   },
 });

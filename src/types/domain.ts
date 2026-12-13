@@ -151,7 +151,9 @@ export interface RewindSettings {
   theme: ThemePreference;
   aiMode: AiProviderMode;
   cloudOptInConfirmed: boolean;
-  geminiApiKey?: string; // Stored locally only; stripped from exports/logs
+  persistGeminiKeyLocally: boolean; // Default false: session storage only
+  geminiApiKey?: string; // Stored only if persistGeminiKeyLocally is true; stripped from exports/logs
+  hasGeminiApiKey?: boolean; // Derived status flag for UI without exposing key unnecessarily
   geminiModel: string;
   embeddingModel: string;
   perSiteDisabledDomains: string[];

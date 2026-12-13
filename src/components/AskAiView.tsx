@@ -10,6 +10,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { cn } from '@/lib/cn';
+import { isSafeHttpUrl } from '@/lib/url-guard';
 import { useRewindStore } from '@/state/useRewindStore';
 
 const EXAMPLE_QUESTIONS = [
@@ -17,6 +18,20 @@ const EXAMPLE_QUESTIONS = [
   'Which tutorials did I read about Docker storage?',
   'What was the internship stipend I checked recently?',
 ];
+
+function renderSafeInlineBold(text: string): React.ReactNode {
+  const parts = text.split(/(\*\*[^*\n]+\*\*)/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+      return (
+        <strong key={idx} className="font-semibold">
+          {part.slice(2, -2)}
+        </strong>
+      );
+    }
+    return <React.Fragment key={idx}>{part}</React.Fragment>;
+  });
+}
 
 export const AskAiView: React.FC = () => {
   const {
@@ -36,10 +51,11 @@ export const AskAiView: React.FC = () => {
   const isCloudReady = Boolean(
     settings?.aiMode === 'cloud_gemini' &&
       settings?.cloudOptInConfirmed &&
-      settings?.geminiApiKey?.trim(),
+      settings?.hasGeminiApiKey,
   );
 
   const openUrl = (url: string) => {
+    if (!isSafeHttpUrl(url)) return;
     if (typeof chrome !== 'undefined' && chrome.tabs?.create) {
       void chrome.tabs.create({ url });
     } else {
@@ -60,14 +76,17 @@ export const AskAiView: React.FC = () => {
       <div className="px-3 py-2 border-b border-[var(--rw-border)] bg-[var(--rw-surface)] flex items-center justify-between gap-2">
         <div className="flex items-center gap-1.5 text-xs">
           {isCloudReady ? (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 font-medium">
-              <Cloud className="w-3 h-3" />
-              Cloud Gemini (Opt-in)
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 font-medium whitespace-nowrap">
+              <Cloud className="w-3 h-3 shrink-0" />
+              Cloud Gemini
             </span>
           ) : (
-            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--rw-surface-muted)] text-[var(--rw-text)] border border-[var(--rw-border)] font-medium">
-              <Cpu className="w-3 h-3" />
-              Local Extractive Mode
+            <span
+              title="Extractive synthesis from local memories (no generative LLM)"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--rw-surface-muted)] text-[var(--rw-text)] border border-[var(--rw-border)] font-medium whitespace-nowrap"
+            >
+              <Cpu className="w-3 h-3 shrink-0" />
+              Local Extractive
             </span>
           )}
         </div>
@@ -152,7 +171,12 @@ export const AskAiView: React.FC = () => {
               </div>
             )}
 
-            <div className="whitespace-pre-wrap break-words">{msg.content}</div>
+            <div className="whitespace-pre-wrap break-words">{renderSafeInlineBold(msg.content)}</div>
+            {msg.role === 'assistant' && msg.mode === 'local_extractive' && (
+              <p className="mt-1.5 text-[10px] text-[var(--rw-text-muted)]">
+                Extractive synthesis from local memories (no generative LLM).
+              </p>
+            )}
 
             {msg.citations.length > 0 && (
               <div className="mt-2.5 pt-2 border-t border-[var(--rw-border)] space-y-1.5">

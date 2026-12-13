@@ -103,7 +103,8 @@ export async function generateGeminiGroundedAnswer(
 
     if (!response.ok) {
       const errBody = await response.text().catch(() => '');
-      throw new Error(`Gemini API request failed (${response.status}): ${errBody.slice(0, 200)}`);
+      const scrubbedErr = errBody.replace(/AIza[0-9A-Za-z\-_]{20,}/g, '[REDACTED_KEY]');
+      throw new Error(`Gemini API request failed (${response.status}): ${scrubbedErr.slice(0, 200)}`);
     }
 
     const json = (await response.json()) as {

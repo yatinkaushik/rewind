@@ -26,6 +26,8 @@ export const SettingsView: React.FC = () => {
     blockedDomains,
     activeTabDomain,
     updateSettings,
+    setGeminiApiKey,
+    clearGeminiApiKey,
     toggleSiteRecording,
     addBlockedDomain,
     removeBlockedDomain,
@@ -37,7 +39,8 @@ export const SettingsView: React.FC = () => {
   } = useRewindStore();
 
   const [newBlockDomain, setNewBlockDomain] = useState('');
-  const [apiKeyInput, setApiKeyInput] = useState(settings?.geminiApiKey ?? '');
+  const [apiKeyInput, setApiKeyInput] = useState('');
+  const [persistKey, setPersistKey] = useState(Boolean(settings?.persistGeminiKeyLocally));
   const [statusNote, setStatusNote] = useState<string | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
 
@@ -46,8 +49,8 @@ export const SettingsView: React.FC = () => {
   }, [refreshStatsAndModel]);
 
   useEffect(() => {
-    setApiKeyInput(settings?.geminiApiKey ?? '');
-  }, [settings?.geminiApiKey]);
+    setPersistKey(Boolean(settings?.persistGeminiKeyLocally));
+  }, [settings?.persistGeminiKeyLocally]);
 
   if (!settings) return null;
 
@@ -94,11 +97,18 @@ export const SettingsView: React.FC = () => {
   };
 
   const handleSaveCloudConfig = async () => {
-    await updateSettings({
-      geminiApiKey: apiKeyInput.trim() || undefined,
-      aiMode: settings.cloudOptInConfirmed && apiKeyInput.trim() ? 'cloud_gemini' : 'local_extractive',
-    });
-    setStatusNote('AI provider settings saved locally.');
+    if (apiKeyInput.trim()) {
+      await setGeminiApiKey(apiKeyInput.trim(), persistKey);
+      setApiKeyInput('');
+      setStatusNote(
+        persistKey
+          ? 'Gemini API key saved locally in browser IndexedDB.'
+          : 'Gemini API key stored for this browser session only.',
+      );
+    } else {
+      await updateSettings({ persistGeminiKeyLocally: persistKey });
+      setStatusNote('Cloud AI storage preference updated.');
+    }
   };
 
   return (
@@ -308,12 +318,20 @@ export const SettingsView: React.FC = () => {
 
       {/* Optional Cloud AI (Gemini) */}
       <section className="rounded-lg border border-[var(--rw-border)] bg-[var(--rw-surface)] p-3 space-y-2.5">
-        <h2 className="text-sm font-semibold">Optional Cloud AI (Gemini)</h2>
+        <div className="flex items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold">Optional Cloud AI (Gemini)</h2>
+          {settings.hasGeminiApiKey && (
+            <span className="px-2 py-0.5 rounded-full bg-[var(--rw-surface-muted)] text-[10px] font-medium">
+              Key configured ({settings.persistGeminiKeyLocally ? 'persistent' : 'session-only'})
+            </span>
+          )}
+        </div>
         <p className="text-[11px] text-[var(--rw-text-muted)] leading-relaxed">
           Disabled by default. If enabled, only your question and top matching sanitized memory
           snippets (up to 5 pages) are sent to Google Gemini when you explicitly submit in Ask AI.
-          Your API key is stored locally in browser IndexedDB (unencrypted at rest beyond OS profile
-          isolation) and excluded from exports and logs.
+          Keys default to session-only memory and are cleared when the browser closes unless you
+          opt in to local persistence (IndexedDB is unencrypted beyond OS profile isolation). Keys
+          are always excluded from exports and logs.
         </p>
 
         <label className="flex items-center gap-2 cursor-pointer">
@@ -323,28 +341,41 @@ export const SettingsView: React.FC = () => {
             onChange={(e) =>
               void updateSettings({
                 cloudOptInConfirmed: e.target.checked,
-                aiMode: e.target.checked && apiKeyInput.trim() ? 'cloud_gemini' : 'local_extractive',
+                aiMode: e.target.checked && settings.hasGeminiApiKey ? 'cloud_gemini' : 'local_extractive',
               })
             }
           />
           <span>I opt in to sending bounded query context to Gemini</span>
         </label>
 
+        <label className="flex items-center gap-2 cursor-pointer">
+          <input
+            type="checkbox"
+            checked={persistKey}
+            onChange={(e) => {
+              const checked = e.target.checked;
+              setPersistKey(checked);
+              void updateSettings({ persistGeminiKeyLocally: checked });
+            }}
+          />
+          <span>Remember API key across browser restarts (optional)</span>
+        </label>
+
         <input
           type="password"
           value={apiKeyInput}
           onChange={(e) => setApiKeyInput(e.target.value)}
-          placeholder="Paste your Gemini API key (optional)"
+          placeholder={settings.hasGeminiApiKey ? 'Enter new key to replace existing key' : 'Paste your Gemini API key (optional)'}
           aria-label="Gemini API key"
           className="w-full px-2.5 py-1.5 rounded border border-[var(--rw-border)] bg-[var(--rw-bg)]"
         />
 
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <select
             aria-label="Gemini model"
             value={settings.geminiModel}
             onChange={(e) => void updateSettings({ geminiModel: e.target.value })}
-            className="flex-1 px-2 py-1.5 rounded border border-[var(--rw-border)] bg-[var(--rw-bg)]"
+            className="flex-1 min-w-[140px] px-2 py-1.5 rounded border border-[var(--rw-border)] bg-[var(--rw-bg)]"
           >
             <option value="gemini-2.5-flash">gemini-2.5-flash</option>
             <option value="gemini-2.5-pro">gemini-2.5-pro</option>
@@ -356,6 +387,19 @@ export const SettingsView: React.FC = () => {
           >
             Save
           </button>
+          {settings.hasGeminiApiKey && (
+            <button
+              type="button"
+              onClick={async () => {
+                await clearGeminiApiKey();
+                setApiKeyInput('');
+                setStatusNote('Gemini API key cleared.');
+              }}
+              className="px-2.5 py-1.5 rounded border border-[var(--rw-border)] hover:bg-[var(--rw-surface-muted)] cursor-pointer"
+            >
+              Clear Key
+            </button>
+          )}
         </div>
       </section>
 

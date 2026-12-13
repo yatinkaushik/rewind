@@ -1,62 +1,63 @@
-# Rewind — Local-First AI Browser Memory
+# Rewind — Local-First AI Browser Memory (`v0.2.0` Beta)
 
 **Never lose anything you find online.**
 
-Rewind is a privacy-first, local-first Manifest V3 browser extension that indexes the meaningful content of webpages you visit inside your browser's IndexedDB so you can retrieve them using natural language search and grounded conversational AI.
+Rewind is a privacy-first, local-first Manifest V3 browser extension that captures and indexes the meaningful text of webpages you visit inside your browser's IndexedDB so you can retrieve them with natural language search and grounded conversational recall.
 
-## Features
-- **Privacy-First Capture:** Consent-gated recording (nothing recorded until onboarding consent), Readability + structured fallback extraction, SPA navigation detection, URL credential/token sanitization, and automatic exclusion of banking, webmail, private messaging, login/checkout pages, password fields, and incognito windows.
-- **Local IndexedDB Storage (Dexie.js):** Content-hash deduplication, visit tracking, cascading deletion, configurable retention (90 days default) & storage budget (500 MB default), JSON export (API keys stripped), and optional `history` metadata import.
-- **Hybrid Search (BM25 + 384-d Vectors + RRF k=60):** Parallel `IDBKeyRange.only()` BM25 keyword retrieval fused with local semantic embeddings (`Xenova/all-MiniLM-L6-v2` in an MV3 offscreen document) and natural-language temporal/site query parsing.
-- **Grounded Ask AI:** Local zero-LLM extractive answer synthesis with clickable citations by default, plus an optional explicit opt-in Gemini cloud adapter (`x-goog-api-key` header) protected by prompt-injection sanitization.
-- **Compact Side Panel UI:** Search, Ask AI, Timeline, and Settings views with dark/light/system themes and keyboard navigation.
+## Verified Features
+- **Consent-Gated Privacy Engine:** Nothing is recorded until onboarding consent is granted. Automatically excludes banking, webmail, private messaging, login/checkout pages, password fields, `contenteditable` user inputs, hidden DOM text, and incognito windows, and strips URL credentials/auth/tracking tokens.
+- **Local IndexedDB Storage (Dexie v2):** Content-hash deduplication, visit history, cascading deletion (including conversation citation scrubbing), configurable retention (`90` days default) & storage budget (`500 MB` default), safe JSON export (API keys excluded), and optional `history` metadata import.
+- **Local AI Semantic + Hybrid Search:** Runs `Xenova/all-MiniLM-L6-v2` (384-d quantized embeddings) locally in an MV3 offscreen document via ONNX Runtime Web WASM SIMD (with WebGPU fallback), fused with parallel `IDBKeyRange.only()` BM25 keyword retrieval using Reciprocal Rank Fusion (`k = 60`) and natural-language date/domain query parsing. Works completely offline after initial model caching.
+- **Grounded Ask AI:** Default zero-LLM `Local Extractive` synthesis with clickable `[N]` source citations, plus an optional explicit opt-in Gemini cloud adapter (`chrome.storage.session` key storage by default, `x-goog-api-key` header, prompt-injection sanitization).
+- **Compact Side Panel UI:** Responsive `320px–500px+` Search, Ask AI, Timeline, and Settings views with Light/Dark/System themes and keyboard navigation.
+
+## Screenshots (Captured from Running Extension)
+![Rewind Search Light](docs/screenshots/sidepanel-search-light.png)
+![Rewind Search Dark](docs/screenshots/sidepanel-search-dark.png)
+![Rewind Ask AI](docs/screenshots/sidepanel-ask-ai.png)
+![Rewind Timeline](docs/screenshots/sidepanel-timeline.png)
+![Rewind Settings](docs/screenshots/sidepanel-settings.png)
 
 ## Architecture
 ```mermaid
 flowchart LR
-  Web["Webpages"] -->|"Content Script (Isolated)"| Extract["Readability + Fallback"]
-  Extract -->|"Validated Message"| BG["MV3 Service Worker"]
-  BG -->|"Privacy Rules"| DB["Dexie IndexedDB"]
-  BG -->|"Offscreen Bridge"| Offscreen["Offscreen Document (Transformers.js ONNX)"]
+  Web["Webpages (HTTP/HTTPS)"] -->|"Isolated Content Script"| Extract["Readability + Fallback (No Inputs/Hidden DOM)"]
+  Extract -->|"Origin-Authorized Messaging"| BG["MV3 Service Worker (~154 kB)"]
+  BG -->|"Privacy Rules & URL Sanitizer"| DB["Dexie IndexedDB"]
+  BG -->|"Offscreen Bridge"| Offscreen["Offscreen Document (Transformers.js WASM/WebGPU)"]
   Offscreen --> DB
-  UI["Side Panel (React + Zustand)"] -->|"Hybrid RRF Search & Ask AI"| BG
+  UI["Side Panel / Onboarding / Options"] -->|"Hybrid RRF Search & Ask AI"| BG
 ```
 
-## Technology Stack
-- **Extension:** WXT `0.21.5`, Manifest V3, TypeScript (`strict: true`)
-- **UI:** React 19, Tailwind CSS v4, Lucide Icons, Zustand
-- **Storage & Parsing:** Dexie.js `4.4.7`, `@mozilla/readability` `0.6.0`
-- **Local AI:** `@huggingface/transformers` `4.3.2`, ONNX Runtime Web
-- **Testing:** Vitest `3.2.7`, `fake-indexeddb`, `jsdom`, Playwright `1.66.0`
+## Real Browser Benchmarks & Relevance
+Measured inside isolated Chromium (`HeadlessChrome/159.0.0.0`) with production `Xenova/all-MiniLM-L6-v2`:
+- **WASM SIMD Inference:** Cold init `5,221 ms`, Cached init `1,097 ms`, Query embed p50 **`24.1 ms`** (`p95 104.9 ms`), Batch throughput **`38.8 docs/sec`** (5x faster than WebGPU `181.3 ms` p50 on this compact encoder).
+- **Chromium IndexedDB Scale (Warm Retrieval p95):** `4.7 ms` @ 100 docs, `13.1 ms` @ 1,000 docs, `127.4 ms` @ 10,000 docs.
+- **100-Doc / 62-Query Real-Model Relevance Evaluation:**
+  - English overall (51 queries): BM25 Recall@5 `94.1%` (MRR `0.913`) -> **Hybrid RRF Recall@5 `100.0%` (`96.1%` Recall@1, MRR `0.980`)**.
+  - Held-out English split (15 queries): **100.0% Recall@1 & Recall@5, MRR `1.000`**.
+  - Hindi/Hinglish (6 queries): Hybrid Recall@5 `50.0%` (MRR `0.435`) — `all-MiniLM-L6-v2` is English-centric.
+
+## Installation (Unpacked Beta)
+See [docs/INSTALLATION.md](docs/INSTALLATION.md) and [docs/BETA_TESTING.md](docs/BETA_TESTING.md):
+```bash
+pnpm install
+pnpm build
+```
+Load `.output/chrome-mv3/` (`27.98 MB`) via **Developer mode -> Load unpacked** in `chrome://extensions`, `edge://extensions`, or `brave://extensions`.
 
 ## Development Commands
 ```bash
-pnpm install        # Install dependencies, sync ONNX runtime assets, run wxt prepare
-pnpm dev            # Run WXT development build
-pnpm build          # Build production MV3 extension to .output/chrome-mv3/
-pnpm zip            # Package beta extension ZIP to .output/
-pnpm typecheck      # Strict TypeScript check
-pnpm test           # Unit, integration, and security tests
-pnpm test:e2e       # Playwright isolated-profile MV3 extension E2E test
-pnpm bench          # Run scale benchmarks & relevance evaluation
+pnpm typecheck     # Strict TypeScript check
+pnpm test          # Vitest unit, integration, and security suites
+pnpm test:e2e      # Playwright isolated Chromium E2E + real model & offline tests
+pnpm build         # Build production MV3 extension (.output/chrome-mv3/)
+pnpm zip           # Package beta distribution ZIP (.output/)
+pnpm bench         # Node isolated algorithm & scaling benchmarks
 ```
 
-## Installation (Unpacked Beta)
-1. Run `pnpm install && pnpm build`.
-2. Open `chrome://extensions`, `edge://extensions`, or `brave://extensions` and enable **Developer mode**.
-3. Click **Load unpacked** and select `.output/chrome-mv3/`.
-4. Complete the Onboarding tab to grant explicit recording consent.
-
-## Measured Performance & Evaluation
-Measured via `pnpm bench` (Node `v24.14.0`, `fake-indexeddb/auto`, deterministic 384-d vectors):
-- **Extraction (jsdom):** p50 `6.16 ms`, p95 `11.77 ms` | **Chunking:** p50 `0.32 ms`, p95 `0.59 ms`
-- **100 docs:** Hybrid warm p95 `9.36 ms` (`0.29 MB`)
-- **1,000 docs:** Hybrid warm p95 `27.69 ms` (`2.89 MB`)
-- **10,000 docs:** Hybrid warm p95 `102.83 ms` (`28.98 MB`)
-- **Relevance Evaluation (40-doc corpus, 14 NL/paraphrase queries, concept-projected 384-d vectors):**
-  - Keyword-only (BM25): Recall@5 `78.6%`, MRR `0.786`
-  - Hybrid RRF (`k=60`): Recall@5 `100.0%`, MRR `1.000`
-
-## Documentation & Known Limitations
-- See [docs/PRD.md](docs/PRD.md), [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md), [docs/PRIVACY.md](docs/PRIVACY.md), [docs/THREAT_MODEL.md](docs/THREAT_MODEL.md), [docs/BENCHMARKS.md](docs/BENCHMARKS.md), [docs/BROWSER_COMPATIBILITY.md](docs/BROWSER_COMPATIBILITY.md), and [docs/KNOWN_LIMITATIONS.md](docs/KNOWN_LIMITATIONS.md).
+## Documentation
+- [PRD](docs/PRD.md) · [Architecture](docs/ARCHITECTURE.md) · [Privacy](docs/PRIVACY.md) · [Threat Model](docs/THREAT_MODEL.md)
+- [Database](docs/DATABASE.md) · [AI & Search](docs/AI_SEARCH.md) · [Benchmarks](docs/BENCHMARKS.md) · [Browser Compatibility](docs/BROWSER_COMPATIBILITY.md)
+- [Testing](docs/TESTING.md) · [Troubleshooting](docs/TROUBLESHOOTING.md) · [Beta Testing](docs/BETA_TESTING.md) · [Known Limitations](docs/KNOWN_LIMITATIONS.md)
 - Licensed under [MIT](LICENSE).

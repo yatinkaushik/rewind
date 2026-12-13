@@ -33,25 +33,6 @@ export const SidePanelApp: React.FC = () => {
   }, [bootstrap]);
 
   useEffect(() => {
-    if (typeof chrome === 'undefined' || !chrome.runtime?.onMessage) return;
-    const listener = (msg: unknown) => {
-      if (
-        msg &&
-        typeof msg === 'object' &&
-        (msg as { type?: string }).type === 'OFFSCREEN_MODEL_STATUS'
-      ) {
-        const status = (msg as { status?: ModelStatus }).status;
-        if (status) {
-          useRewindStore.setState({ modelStatus: status });
-        }
-      }
-      return false;
-    };
-    chrome.runtime.onMessage.addListener(listener);
-    return () => chrome.runtime.onMessage.removeListener(listener);
-  }, []);
-
-  useEffect(() => {
     if (typeof chrome === 'undefined' || !chrome.tabs?.onActivated) return;
     const onActivated = () => void refreshActiveTabDomain();
     chrome.tabs.onActivated.addListener(onActivated);
@@ -123,7 +104,7 @@ export const SidePanelApp: React.FC = () => {
               onClick={() => setActiveTab(tab.id)}
               aria-current={active ? 'page' : undefined}
               className={cn(
-                'flex items-center justify-center gap-1.5 py-2 text-xs font-medium border-b-2 transition-colors cursor-pointer',
+                'flex items-center justify-center gap-1.5 py-2 text-xs font-medium border-b-2 transition-colors duration-75 cursor-pointer',
                 active
                   ? 'border-[var(--rw-accent)] text-[var(--rw-text)]'
                   : 'border-transparent text-[var(--rw-text-muted)] hover:text-[var(--rw-text)]',

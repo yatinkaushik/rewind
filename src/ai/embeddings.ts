@@ -25,31 +25,27 @@ export function configureTransformersEnvForExtension(): void {
     env.backends.onnx.wasm.numThreads = 1;
     env.backends.onnx.wasm.proxy = false;
     env.backends.onnx.wasm.wasmPaths = {
-      mjs: chrome.runtime.getURL('onnx/ort-wasm-simd-threaded.mjs'),
-      wasm: chrome.runtime.getURL('onnx/ort-wasm-simd-threaded.wasm'),
+      mjs: chrome.runtime.getURL('onnx/ort-wasm-simd-threaded.asyncify.mjs'),
+      wasm: chrome.runtime.getURL('onnx/ort-wasm-simd-threaded.asyncify.wasm'),
     };
   }
 }
 
 async function detectPreferredDevice(): Promise<'webgpu' | 'wasm'> {
+  // Empirical Chromium benchmark on Xenova/all-MiniLM-L6-v2 (22M q8):
+  // WASM SIMD achieved 24.1 ms p50 (38.8 docs/s batch) vs WebGPU 181.3 ms p50 (8.7 docs/s)
+  // due to GPU buffer dispatch overhead on short sequences. Prefer WASM first.
+  if (typeof WebAssembly === 'object') {
+    return 'wasm';
+  }
   if (typeof navigator !== 'undefined' && 'gpu' in navigator) {
     try {
       const gpu = (navigator as Navigator & { gpu?: { requestAdapter?: () => Promise<unknown> } }).gpu;
-      if (gpu?.requestAdapter) {
-        const adapter = await gpu.requestAdapter();
-        if (adapter) {
-          // Use JSEP runtime when WebGPU adapter is available
-          if (typeof chrome !== 'undefined' && chrome.runtime?.getURL && env.backends?.onnx?.wasm) {
-            env.backends.onnx.wasm.wasmPaths = {
-              mjs: chrome.runtime.getURL('onnx/ort-wasm-simd-threaded.jsep.mjs'),
-              wasm: chrome.runtime.getURL('onnx/ort-wasm-simd-threaded.jsep.wasm'),
-            };
-          }
-          return 'webgpu';
-        }
+      if (gpu?.requestAdapter && (await gpu.requestAdapter())) {
+        return 'webgpu';
       }
     } catch {
-      // Fallback to WASM
+      // Ignore
     }
   }
   return 'wasm';
@@ -99,13 +95,6 @@ export class LocalEmbeddingEngine {
       });
 
       const loadWithDevice = async (device: 'webgpu' | 'wasm') => {
-        if (device === 'wasm' && typeof chrome !== 'undefined' && chrome.runtime?.getURL && env.backends?.onnx?.wasm) {
-          env.backends.onnx.wasm.wasmPaths = {
-            mjs: chrome.runtime.getURL('onnx/ort-wasm-simd-threaded.mjs'),
-            wasm: chrome.runtime.getURL('onnx/ort-wasm-simd-threaded.wasm'),
-          };
-        }
-
         return pipeline('feature-extraction', modelId, {
           device,
           dtype: 'q8',

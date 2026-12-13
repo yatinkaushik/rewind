@@ -25,17 +25,21 @@ export default defineContentScript({
       if (chrome.extension?.inIncognitoContext) return;
 
       try {
-        const settingsRes = (await chrome.runtime.sendMessage({
-          type: 'GET_SETTINGS',
-        })) as RuntimeResponse<RewindSettings> | undefined;
+        const stateRes = (await chrome.runtime.sendMessage({
+          type: 'GET_RECORDING_STATE',
+        })) as
+          | RuntimeResponse<
+              Pick<RewindSettings, 'onboardingCompleted' | 'recordingConsentGranted' | 'recordingEnabled'>
+            >
+          | undefined;
 
-        const settings = settingsRes?.data;
+        const state = stateRes?.data;
         if (
-          !settingsRes?.ok ||
-          !settings ||
-          !settings.onboardingCompleted ||
-          !settings.recordingConsentGranted ||
-          !settings.recordingEnabled
+          !stateRes?.ok ||
+          !state ||
+          !state.onboardingCompleted ||
+          !state.recordingConsentGranted ||
+          !state.recordingEnabled
         ) {
           return;
         }

@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Clock, ExternalLink, Loader2, RefreshCw, Trash2 } from 'lucide-react';
+import { isSafeHttpUrl } from '@/lib/url-guard';
 import { useRewindStore } from '@/state/useRewindStore';
 import type { DocumentRecord, PageCategory } from '@/types/domain';
 
@@ -28,6 +29,7 @@ export const TimelineView: React.FC = () => {
   }, [domainFilter, categoryFilter, loadTimeline]);
 
   const openUrl = (url: string) => {
+    if (!isSafeHttpUrl(url)) return;
     if (typeof chrome !== 'undefined' && chrome.tabs?.create) {
       void chrome.tabs.create({ url });
     } else {

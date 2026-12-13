@@ -2,52 +2,36 @@
 
 **Last Updated:** 2026-12-13  
 **Branch:** `main`  
-**Status:** Initial Beta Release Candidate (`v0.1.0`) — Built, Verified, and Packaged Locally
+**Version:** `0.2.0` (Beta Release Candidate)
 
 ## Task Tracker
 
-| Area | Task | Status | Notes |
+| Phase | Scope | Status | Verification |
 | :--- | :--- | :--- | :--- |
-| Phase 0 | Environment, WXT, MV3 CSP, ONNX WASM asset routing | Completed and verified | Bundled `public/onnx/*` via `scripts/sync-onnx-assets.mjs`, `useWasmCache=false` |
-| Phase 1 | WXT foundation (`background`, `content`, `offscreen`, `sidepanel`, `onboarding`, `options`) | Completed and verified | Strict TypeScript, theme support, error boundaries, runtime message validation |
-| Phase 2 | Content capture & privacy engine (Readability + fallback, SPA, URL sanitizer, sensitive rules) | Completed and verified | Consent-gated; excludes incognito, password fields, banking/email/messaging/auth |
-| Phase 3 | Dexie v2 IndexedDB schema, repository, cascading deletes, retention/budget, durable queue | Completed and verified | Crash recovery for stale `processing` locks, exponential backoff, backpressure |
-| Phase 4 | Hybrid search (BM25 + 384-d vectors + RRF `k=60` + NL query parser) | Completed and verified | Optimized BM25 (`IDBKeyRange.only()`) & `O(top-K)` doc reads |
-| Phase 5 | Conversational AI (local extractive RAG + opt-in Gemini adapter + prompt guard) | Completed and verified | Prompt-injection filtering, `x-goog-api-key` header, bounded context |
-| Phase 6 | Side panel UI (Search, Ask AI, Timeline, Settings) + Onboarding + Options | Completed and verified | Keyboard navigation, live model status, JSON export (API key stripped) |
-| Phase 7 | Unit, integration, security, and Playwright MV3 E2E tests | Completed and verified | 30/30 Vitest + 1/1 isolated Chromium E2E passed |
-| Phase 8 | Scale benchmarks (100 / 1,000 / 10,000 docs) & relevance eval | Completed and verified | 10k hybrid p95 = 102.83 ms; Hybrid Recall@5 = 100% on synthetic eval |
-| Phase 9 | Cross-browser validation (Chromium, Edge, Brave) | Completed and verified | Edge & Brave verified for extension load, service worker, `sidePanel`, `offscreen` |
-| Phase 10 | Production hardening, `pnpm audit --prod`, docs, CI, beta ZIP | Completed and verified | Zero prod audit vulnerabilities; `.output/rewind-extension-0.1.0-chrome.zip` |
-| Optional | Full cached offline `Xenova/all-MiniLM-L6-v2` browser inference latency benchmark | Deferred | Verified download progress to 50% in 60s window; full cached warm inference next |
-| Optional | Local generative LLM (WebLLM / Chrome Built-in AI) | Deferred | Safe local extractive RAG active by default |
+| Phase 0 | Baseline checks & deterministic queue clock (`nowFn`) | Completed & verified | 5 consecutive `pnpm test` runs (30/30 each) |
+| Phase 1 | Real `Xenova/all-MiniLM-L6-v2` inference, restart & offline verification | Completed & verified | `real-inference.spec.ts` passed (`5,916 ms` init, offline verified) |
+| Phase 2 | 100-doc / 62-query real-model relevance eval (primary, held-out, zero-result, Hindi/Hinglish) | Completed & verified | English Hybrid R@5 `100.0%` (`96.1%` R@1, `MRR 0.980`); Held-out `100.0%` |
+| Phase 3 | Real Chromium WebGPU vs WASM benchmarks + 100/1k/10k Chromium IndexedDB scale | Completed & verified | WASM `24.1 ms` p50 query embed (`38.8 docs/s`); 10k retrieval p95 `127.4 ms` |
+| Phase 4 | Security audit: origin-based sender auth, session Gemini key, `<all_urls>` WAR removal, `contenteditable`/hidden DOM exclusion, `isSafeHttpUrl` | Completed & verified | `security.test.ts` (7/7), `pnpm audit --prod` (0 vulns) |
+| Phase 5 | Data integrity: citation scrubbing on delete, mid-flight delete cancellation, deterministic clock | Completed & verified | `db-and-search.test.ts` (5/5) |
+| Phase 6 | Cross-browser automated E2E (Playwright Chromium, Edge, Brave) & Chrome policy check | Completed & verified | Chromium, Edge, Brave passed capture/exclusion/search; desktop Chrome requires manual Load Unpacked |
+| Phase 7 | UI review (320–500px), stale search guard, model banner, bold formatting, real screenshots | Completed & verified | `overflowResults` true at 320/360/400/500px; screenshots in `docs/screenshots/` |
+| Phase 8 | Bundle & resource optimization | Completed & verified | Unpacked `70.61 MB -> 27.98 MB` (-60.4%); ZIP `17.34 MB -> 6.97 MB` (-59.8%) |
+| Phase 9 | Optional local generative AI probe | Evaluated & deferred | `LanguageModel.availability()` `unavailable` in Chromium / `absent` in Edge & Brave; extractive mode retained |
+| Phase 10 | Final regression suite & packaging | Completed & verified | `typecheck`, `vitest` (33/33 x2), `playwright` (2/2), `zip`, `audit` all passed |
+| Phase 11 | Beta release docs, SHA-256, troubleshooting, beta guide, issue templates, launch draft | Completed & verified | `.output/rewind-extension-0.2.0-chrome.zip` (`330fb340...`) |
 
-## Key Architecture Decisions
-1. **Isolated ONNX Runtime Bundle:** Kept `@huggingface/transformers` out of `background.ts` via `src/ai/constants.ts`, reducing `background.js` from 72.32 MB to 151.36 kB.
-2. **CSP-Safe WASM Configuration:** Disabled `env.useWasmCache` to avoid `blob:` factory URLs blocked by MV3 CSP, and mapped `wasmPaths` to `chrome.runtime.getURL('onnx/...')`.
-3. **Prototype Pollution Fix (`Object.hasOwn`):** Fixed `validateRuntimeRequest` where `'__proto__' in obj` rejected legitimate `UPDATE_SETTINGS` payloads via `Object.prototype`.
-4. **IndexedDB Search Scaling:** Switched BM25 lookups from `anyOf()` cursor spans to parallel `equals()` queries and `executeHybridSearch` to `O(top-K)` `bulkGet()` after scoring.
+## Packaging & Checksum
+- Unpacked build: `.output/chrome-mv3/` (`27.98 MB`, `background.js` `154.09 kB`)
+- Beta ZIP: `.output/rewind-extension-0.2.0-chrome.zip` (`6.97 MB`)
+- SHA-256: `330fb340dde6da79832b9fc4491c86c123123ef9eeabb45b5bfa14af519cdb8e`
 
-## Verification Commands & Actual Results
-- `pnpm typecheck`: Passed (`0` errors).
-- `pnpm test`: Passed (`5` files, `30/30` tests: unit, integration, security).
-- `pnpm test:e2e`: Passed (`1/1` Playwright isolated-profile MV3 E2E test in `25.0s`).
-- `pnpm build`: Passed (`1.40s`, `.output/chrome-mv3/`, `background.js` `151.36 kB`).
-- `pnpm zip`: Passed (`.output/rewind-extension-0.1.0-chrome.zip`, `17.34 MB`).
-- `pnpm bench`: Passed (10k hybrid warm p95 `102.83 ms`; 40-doc synthetic eval Recall@5 `100%` hybrid vs `78.6%` keyword-only).
-- `pnpm audit --prod`: Passed (`No known vulnerabilities found`).
-
-## Exact Commands to Resume Development
+## Exact Continuation Commands
 ```bash
 cd "d:\VS code\rewind"
 pnpm install
 pnpm typecheck
 pnpm test
-pnpm build
-pnpm test:e2e
+pnpm zip
+pnpm exec playwright test
 ```
-
-## Prioritized Next Tasks
-1. Benchmark cold & warm `Xenova/all-MiniLM-L6-v2` embedding throughput inside an isolated Chromium profile once weights finish caching.
-2. Add multi-browser Playwright E2E coverage for `msedge.exe` and `brave.exe` full capture flows.
-3. Add optional Chrome Built-in AI / WebGPU local generative adapter behind capability detection.

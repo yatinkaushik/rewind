@@ -51,6 +51,11 @@ export function cosineSimilarityNormalized(a: Float32Array, b: Float32Array): nu
 export class VectorIndexCache {
   private entries: CachedVectorEntry[] | null = null;
   private dimensions = 0;
+  private readonly maxVectors: number;
+
+  constructor(maxVectors = 50_000) {
+    this.maxVectors = maxVectors;
+  }
 
   invalidate(): void {
     this.entries = null;
@@ -60,7 +65,7 @@ export class VectorIndexCache {
     if (this.entries) {
       return { entries: this.entries, dimensions: this.dimensions };
     }
-    const rows = await db.embeddings.toArray();
+    const rows = await db.embeddings.limit(this.maxVectors).toArray();
     const loaded: CachedVectorEntry[] = [];
     let dims = 0;
     for (const row of rows) {

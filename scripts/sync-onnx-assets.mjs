@@ -26,11 +26,16 @@ try {
 }
 
 const filesToCopy = [
-  'ort-wasm-simd-threaded.mjs',
-  'ort-wasm-simd-threaded.wasm',
-  'ort-wasm-simd-threaded.jsep.mjs',
-  'ort-wasm-simd-threaded.jsep.wasm',
+  'ort-wasm-simd-threaded.asyncify.mjs',
+  'ort-wasm-simd-threaded.asyncify.wasm',
 ];
+
+// Clean stale unused binaries from previous builds
+for (const existing of fs.readdirSync(destDir)) {
+  if (!filesToCopy.includes(existing)) {
+    fs.rmSync(path.join(destDir, existing), { force: true });
+  }
+}
 
 let copied = 0;
 for (const file of filesToCopy) {

@@ -3,9 +3,10 @@ import { describe, expect, it, vi } from 'vitest';
 import { generateGeminiGroundedAnswer } from '@/ai/gemini-adapter';
 import { buildGroundedContextBlock } from '@/ai/prompt-guard';
 import { extractPageContent } from '@/capture/extractor';
+import { isSafeHttpUrl } from '@/lib/url-guard';
 import { evaluatePagePrivacy } from '@/privacy/sensitive-rules';
 import type { SearchResult } from '@/types/domain';
-import { validateRuntimeRequest } from '@/types/messages';
+import { isAuthorizedSenderForRequest, validateRuntimeRequest } from '@/types/messages';
 
 describe('Security Hardening Suite', () => {
   it('neutralizes XSS payloads and inline scripts during DOM extraction', () => {
@@ -147,5 +148,62 @@ describe('Security Hardening Suite', () => {
     });
 
     vi.unstubAllGlobals();
+  });
+
+  it('enforces cross-context sender authorization boundaries', () => {
+    const extId = 'abcdefghijklmnop';
+
+    // Foreign extension rejected
+    expect(isAuthorizedSenderForRequest('PING', { id: 'evil-ext' }, extId)).toBe(false);
+
+    // Content script (sender.tab present) allowed ONLY CAPTURE_PAGE and GET_RECORDING_STATE
+    const csSender = { id: extId, tab: { id: 1 }, url: 'https://example.com/page' };
+    expect(isAuthorizedSenderForRequest('CAPTURE_PAGE', csSender, extId)).toBe(true);
+    expect(isAuthorizedSenderForRequest('GET_RECORDING_STATE', csSender, extId)).toBe(true);
+    expect(isAuthorizedSenderForRequest('UPDATE_SETTINGS', csSender, extId)).toBe(false);
+    expect(isAuthorizedSenderForRequest('CLEAR_ALL_DATA', csSender, extId)).toBe(false);
+    expect(isAuthorizedSenderForRequest('EXPORT_DATA', csSender, extId)).toBe(false);
+    expect(isAuthorizedSenderForRequest('GET_SETTINGS', csSender, extId)).toBe(false);
+    expect(isAuthorizedSenderForRequest('SET_GEMINI_API_KEY', csSender, extId)).toBe(false);
+
+    // Trusted extension page (including onboarding/options/sidepanel opened inside a browser tab!) allowed privileged actions
+    const uiTabSender = { id: extId, tab: { id: 2 }, url: `chrome-extension://${extId}/onboarding.html` };
+    expect(isAuthorizedSenderForRequest('UPDATE_SETTINGS', uiTabSender, extId)).toBe(true);
+    expect(isAuthorizedSenderForRequest('EXPORT_DATA', uiTabSender, extId)).toBe(true);
+
+    // Trusted extension panel without tab
+    const uiSender = { id: extId, url: `chrome-extension://${extId}/sidepanel.html` };
+    expect(isAuthorizedSenderForRequest('UPDATE_SETTINGS', uiSender, extId)).toBe(true);
+    expect(isAuthorizedSenderForRequest('EXPORT_DATA', uiSender, extId)).toBe(true);
+  });
+
+  it('excludes contenteditable elements, hidden DOM content, and unsafe navigation URLs', () => {
+    const html = `
+      <!doctype html>
+      <html>
+        <head><title>Collaborative Notes</title></head>
+        <body>
+          <main>
+            <h1>Public Documentation</h1>
+            <p>PostgreSQL B-Tree indexes support fast equality and range lookups.</p>
+            <div contenteditable="true">User private draft typed into rich editor MUST NOT BE CAPTURED</div>
+            <div style="display: none">Hidden display-none secret MUST NOT BE CAPTURED</div>
+            <div hidden>Hidden attribute secret MUST NOT BE CAPTURED</div>
+            <span class="sr-only">Screen-reader-only hidden token</span>
+          </main>
+        </body>
+      </html>
+    `;
+    const doc = new DOMParser().parseFromString(html, 'text/html');
+    const payload = extractPageContent(doc, 'https://docs.example.com/pg');
+    expect(payload.text).toContain('PostgreSQL B-Tree indexes');
+    expect(payload.text).not.toContain('MUST NOT BE CAPTURED');
+    expect(payload.text).not.toContain('Screen-reader-only hidden token');
+
+    expect(isSafeHttpUrl('https://example.com/docs')).toBe(true);
+    expect(isSafeHttpUrl('http://127.0.0.1:3000')).toBe(true);
+    expect(isSafeHttpUrl('javascript:alert(1)')).toBe(false);
+    expect(isSafeHttpUrl('data:text/html,<h1>x</h1>')).toBe(false);
+    expect(isSafeHttpUrl('file:///C:/Windows/win.ini')).toBe(false);
   });
 });
