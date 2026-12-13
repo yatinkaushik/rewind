@@ -473,6 +473,46 @@ export default defineBackground(() => {
             return;
           }
 
+          case 'INDEX_PDF_DOCUMENT': {
+            const p = req.payload;
+            if (p.sourceType === 'pdf_url') {
+              const settings = await repo.getSettings();
+              const blockedRows = await repo.getBlockedDomains();
+              const privacy = evaluatePagePrivacy({
+                url: p.normalizedUrl,
+                title: p.title,
+                sensitiveExclusionsEnabled: settings.sensitiveExclusionsEnabled,
+                userBlockedDomains: blockedRows.map((b) => b.domain),
+                perSiteDisabledDomains: settings.perSiteDisabledDomains,
+              });
+              if (!privacy.allowed) {
+                sendResponse({
+                  ok: false,
+                  error: `Skipped PDF due to privacy exclusion (${privacy.reason}).`,
+                } satisfies RuntimeResponse);
+                return;
+              }
+            }
+            const upsertResult = await repo.upsertPdfDocument({
+              normalizedUrl: p.normalizedUrl,
+              domain: p.domain,
+              title: p.title,
+              fileName: p.fileName,
+              sourceType: p.sourceType,
+              pages: p.pages,
+              pageCount: p.pageCount,
+              indexedPages: p.indexedPages,
+              fileSizeBytes: p.fileSizeBytes,
+              isScannedLikely: p.isScannedLikely,
+              isTruncated: p.isTruncated,
+              originalCharCount: p.originalCharCount,
+            });
+            vectorCache.invalidate();
+            void queue.processAvailableJobs(5);
+            sendResponse({ ok: true, data: upsertResult } satisfies RuntimeResponse);
+            return;
+          }
+
           case 'SEARCH_MEMORIES': {
             const settings = await repo.getSettings();
             const response = await executeHybridSearch(db, req.query, {

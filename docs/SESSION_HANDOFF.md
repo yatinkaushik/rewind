@@ -12,7 +12,7 @@
 | S3 Phase 0 | Independent source audit (`docs/CODE_AUDIT.md`), deleted-memory message redaction, CSS-hidden DOM exclusion, settings sanitization | Completed & committed (`d169c51`) | `typecheck`, `vitest` (33/33), `build` passed |
 | S3 Phase 1 | Multilingual semantic search (`Xenova/multilingual-e5-small` optional ~113 MB model, `query:`/`passage:` prefixes, strict model vector isolation, durable `reembed_document` migration) | Completed & verified | `vitest` (35/35); real Chromium 108-doc/34-query eval: Hindi/Hinglish Hybrid R@5 `73.5% -> 100.0%` (Held-out `50.0% -> 100.0%`), EN-25 R@5 `100.0%`, offline WASM `3589 ms` |
 | S3 Phase 2 | Intelligent search ranking & Hinglish/local-TZ date parsing (`exactPhrases`, entity hints, `softTimeWindow`, query-coverage RRF, calibrated confidence floors, `matchReasons` UI tags) | Completed & verified | `typecheck`, `vitest` (35/35), `build` passed; Chromium eval: EN-25 R@1 `92% -> 96%` (MRR `0.980`), E5 Multilingual nDCG@5 `0.885 -> 0.892`, Held-out R@5 `100%` |
-| S3 Phase 3 | PDF memory support (PDF.js local + HTTP/S, page citations) | Pending | — |
+| S3 Phase 3 | PDF memory support (`pdfjs-dist` local legacy worker, local `.pdf` upload + cookieless public HTTP/S PDF fetch, page citations, scanned-PDF & password guards, cascading delete) | Completed & verified | `typecheck`, `vitest` (37/37 incl. `pdf.test.ts`), `build` (`29.84 MB`), `pnpm audit --prod` (`0` vulns) |
 | S3 Phase 4 | Browser omnibox (`rw`) integration | Pending | — |
 | S3 Phase 5 | Smart collections & automatic topic clustering | Pending | — |
 | S3 Phase 6 | Versioned portable backup & restore | Pending | — |

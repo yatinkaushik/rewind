@@ -17,6 +17,7 @@ import type {
 } from '@/types/domain';
 import type {
   AskAiResponsePayload,
+  IndexPdfPayload,
   SearchResponsePayload,
   TimelineResponsePayload,
 } from '@/types/messages';
@@ -78,6 +79,7 @@ interface RewindState {
   selectConversation: (conversationId: string | null) => Promise<void>;
   deleteConversation: (conversationId: string) => Promise<void>;
   importHistory: (daysBack?: number) => Promise<{ imported: number; skippedExisting: number }>;
+  indexPdfPayload: (payload: IndexPdfPayload) => Promise<{ documentId: string; chunkCount: number }>;
   exportData: () => Promise<Record<string, unknown>>;
   clearAllData: (resetSettings?: boolean) => Promise<void>;
 }
@@ -387,6 +389,15 @@ export const useRewindStore = create<RewindState>((set, get) => ({
     });
     await get().refreshStatsAndModel();
     return result;
+  },
+
+  indexPdfPayload: async (payload) => {
+    const res = await sendRuntimeMessage<{ documentId: string; chunkCount: number }>({
+      type: 'INDEX_PDF_DOCUMENT',
+      payload,
+    });
+    await get().refreshStatsAndModel();
+    return res;
   },
 
   exportData: async () => {

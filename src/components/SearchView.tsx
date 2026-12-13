@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
   ExternalLink,
+  FileText,
   Filter,
   Loader2,
   Search,
@@ -12,6 +13,7 @@ import { cn } from '@/lib/cn';
 import { isSafeHttpUrl } from '@/lib/url-guard';
 import { useRewindStore } from '@/state/useRewindStore';
 import type { IndexingStatus, PageCategory } from '@/types/domain';
+import { PdfImportDrawer } from './PdfImportDrawer';
 
 const SUGGESTED_QUERIES = [
   'Kubernetes networking',
@@ -107,6 +109,7 @@ export const SearchView: React.FC = () => {
   } = useRewindStore();
 
   const [showFilters, setShowFilters] = useState(false);
+  const [showPdfDrawer, setShowPdfDrawer] = useState(false);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -202,6 +205,21 @@ export const SearchView: React.FC = () => {
           </div>
           <button
             type="button"
+            onClick={() => setShowPdfDrawer((v) => !v)}
+            title="Index a local or public PDF"
+            aria-label="Toggle PDF indexer"
+            aria-expanded={showPdfDrawer}
+            className={cn(
+              'p-2 rounded-lg border text-xs transition-colors cursor-pointer',
+              showPdfDrawer
+                ? 'border-zinc-900 dark:border-zinc-100 bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900'
+                : 'border-[var(--rw-border)] bg-[var(--rw-bg)] text-[var(--rw-text-muted)] hover:text-[var(--rw-text)]',
+            )}
+          >
+            <FileText className="w-4 h-4" />
+          </button>
+          <button
+            type="button"
             onClick={() => setShowFilters((v) => !v)}
             aria-label="Toggle search filters"
             aria-expanded={showFilters}
@@ -295,6 +313,15 @@ export const SearchView: React.FC = () => {
               )}
             </div>
           </div>
+        )}
+        {showPdfDrawer && (
+          <PdfImportDrawer
+            onClose={() => setShowPdfDrawer(false)}
+            onIndexed={(title) => {
+              setSearchQuery(title);
+              void runSearch(title);
+            }}
+          />
         )}
         {modelStatus && modelStatus.state !== 'ready' && (
           <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-[var(--rw-text-muted)]">
@@ -397,29 +424,51 @@ export const SearchView: React.FC = () => {
               <div className="flex items-start justify-between gap-2">
                 <button
                   type="button"
-                  onClick={() => openUrl(res.document.url)}
+                  onClick={() => {
+                    if (res.document.source === 'pdf_url' && res.pageNumber) {
+                      openUrl(`${res.document.url.split('#')[0]}#page=${res.pageNumber}`);
+                    } else {
+                      openUrl(res.document.url);
+                    }
+                  }}
                   className="text-left flex-1 min-w-0 cursor-pointer"
                 >
                   <h3 className="text-sm font-medium text-[var(--rw-text)] leading-snug line-clamp-2 hover:underline">
                     <HighlightedText text={res.document.title} terms={res.matchedTerms} />
                   </h3>
                   <div className="mt-0.5 flex items-center gap-1.5 text-[11px] text-[var(--rw-text-muted)] truncate">
-                    <span className="truncate font-medium">{res.document.domain}</span>
+                    <span className="truncate font-medium">
+                      {res.document.source === 'pdf_file' ? 'Local PDF' : res.document.domain}
+                    </span>
+                    {res.pageNumber && (
+                      <>
+                        <span>•</span>
+                        <span>p. {res.pageNumber}</span>
+                      </>
+                    )}
                     <span>•</span>
                     <span>{formatRelativeDate(res.document.lastVisitedAt)}</span>
                   </div>
                 </button>
 
                 <div className="flex items-center gap-1 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => openUrl(res.document.url)}
-                    title="Open page"
-                    aria-label={`Open ${res.document.title}`}
-                    className="p-1.5 rounded text-[var(--rw-text-muted)] hover:text-[var(--rw-text)] hover:bg-[var(--rw-surface-muted)] cursor-pointer"
-                  >
-                    <ExternalLink className="w-3.5 h-3.5" />
-                  </button>
+                  {isSafeHttpUrl(res.document.url) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (res.document.source === 'pdf_url' && res.pageNumber) {
+                          openUrl(`${res.document.url.split('#')[0]}#page=${res.pageNumber}`);
+                        } else {
+                          openUrl(res.document.url);
+                        }
+                      }}
+                      title="Open page"
+                      aria-label={`Open ${res.document.title}`}
+                      className="p-1.5 rounded text-[var(--rw-text-muted)] hover:text-[var(--rw-text)] hover:bg-[var(--rw-surface-muted)] cursor-pointer"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => void deleteDocument(res.document.id)}

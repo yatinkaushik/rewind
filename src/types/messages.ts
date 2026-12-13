@@ -31,6 +31,7 @@ export type RuntimeRequest =
   | { type: 'PING' }
   | { type: 'GET_RECORDING_STATE' }
   | { type: 'CAPTURE_PAGE'; payload: CapturePagePayload }
+  | { type: 'INDEX_PDF_DOCUMENT'; payload: IndexPdfPayload }
   | { type: 'GET_SETTINGS' }
   | { type: 'UPDATE_SETTINGS'; patch: Partial<Omit<RewindSettings, 'id'>> }
   | { type: 'SET_GEMINI_API_KEY'; apiKey: string; persistLocally: boolean }
@@ -63,6 +64,21 @@ export type RuntimeRequest =
   | { type: 'OFFSCREEN_EMBED_TEXTS'; texts: string[]; modelId: string; role?: 'query' | 'passage' }
   | { type: 'OFFSCREEN_MODEL_STATUS'; status: ModelStatus };
 
+export interface IndexPdfPayload {
+  normalizedUrl: string;
+  domain: string;
+  title: string;
+  fileName: string;
+  sourceType: 'pdf_file' | 'pdf_url';
+  pages: Array<{ pageNumber: number; text: string }>;
+  pageCount: number;
+  indexedPages: number;
+  fileSizeBytes: number;
+  isScannedLikely: boolean;
+  isTruncated: boolean;
+  originalCharCount: number;
+}
+
 export interface RuntimeResponse<T = unknown> {
   ok: boolean;
   data?: T;
@@ -73,6 +89,7 @@ const VALID_TYPES = new Set<string>([
   'PING',
   'GET_RECORDING_STATE',
   'CAPTURE_PAGE',
+  'INDEX_PDF_DOCUMENT',
   'GET_SETTINGS',
   'UPDATE_SETTINGS',
   'SET_GEMINI_API_KEY',
@@ -213,6 +230,57 @@ export function validateRuntimeRequest(raw: unknown): RuntimeRequest | null {
           isLikelyAuthOrCheckout: p.isLikelyAuthOrCheckout,
           referrerDomain: typeof p.referrerDomain === 'string' ? p.referrerDomain.slice(0, 255) : undefined,
           isSpaNavigation: typeof p.isSpaNavigation === 'boolean' ? p.isSpaNavigation : undefined,
+        },
+      };
+    }
+
+    case 'INDEX_PDF_DOCUMENT': {
+      if (!isPlainObject(raw.payload)) return null;
+      const p = raw.payload;
+      if (
+        typeof p.normalizedUrl !== 'string' ||
+        p.normalizedUrl.length === 0 ||
+        p.normalizedUrl.length > MAX_URL_CHARS ||
+        typeof p.domain !== 'string' ||
+        typeof p.title !== 'string' ||
+        typeof p.fileName !== 'string' ||
+        (p.sourceType !== 'pdf_file' && p.sourceType !== 'pdf_url') ||
+        !Array.isArray(p.pages) ||
+        p.pages.length > 120 ||
+        typeof p.pageCount !== 'number' ||
+        typeof p.indexedPages !== 'number' ||
+        typeof p.fileSizeBytes !== 'number' ||
+        typeof p.isScannedLikely !== 'boolean' ||
+        typeof p.isTruncated !== 'boolean' ||
+        typeof p.originalCharCount !== 'number'
+      ) {
+        return null;
+      }
+      const validPages = p.pages.filter(
+        (pg): pg is { pageNumber: number; text: string } =>
+          isPlainObject(pg) &&
+          typeof pg.pageNumber === 'number' &&
+          Number.isFinite(pg.pageNumber) &&
+          pg.pageNumber >= 1 &&
+          typeof pg.text === 'string' &&
+          pg.text.length <= MAX_TEXT_CHARS,
+      );
+      if (validPages.length !== p.pages.length) return null;
+      return {
+        type: 'INDEX_PDF_DOCUMENT',
+        payload: {
+          normalizedUrl: p.normalizedUrl,
+          domain: p.domain.slice(0, 255),
+          title: p.title.slice(0, 300),
+          fileName: p.fileName.slice(0, 260),
+          sourceType: p.sourceType,
+          pages: validPages,
+          pageCount: p.pageCount,
+          indexedPages: p.indexedPages,
+          fileSizeBytes: p.fileSizeBytes,
+          isScannedLikely: p.isScannedLikely,
+          isTruncated: p.isTruncated,
+          originalCharCount: p.originalCharCount,
         },
       };
     }

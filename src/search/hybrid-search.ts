@@ -171,10 +171,14 @@ export async function executeHybridSearch(
 
   const chunkIdsToLoad = topSem.map((h) => h.bestChunkId);
   const chunkTextById = new Map<string, string>();
+  const chunkPageById = new Map<string, number | undefined>();
   if (chunkIdsToLoad.length > 0) {
     const chunks = await db.chunks.bulkGet(chunkIdsToLoad);
     for (const c of chunks) {
-      if (c) chunkTextById.set(c.id, c.text);
+      if (c) {
+        chunkTextById.set(c.id, c.text);
+        if (c.pageNumber !== undefined) chunkPageById.set(c.id, c.pageNumber);
+      }
     }
   }
 
@@ -184,6 +188,7 @@ export async function executeHybridSearch(
     semanticHits: topSem,
     documentsById,
     chunkTextById,
+    chunkPageById,
     queryTerms,
     categoryBoosts: parsed.categoryBoosts,
     exactPhrases: parsed.exactPhrases,

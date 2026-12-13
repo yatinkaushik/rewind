@@ -67,6 +67,7 @@ export function synthesizeExtractiveAnswer(input: ExtractiveAnswerInput): Ground
         domain: r.document.domain,
         snippet: r.snippet,
         visitedAt: r.document.lastVisitedAt,
+        pageNumber: r.pageNumber,
       })),
       insufficientEvidence: true,
     };
@@ -97,7 +98,8 @@ export function synthesizeExtractiveAnswer(input: ExtractiveAnswerInput): Ground
       day: 'numeric',
     });
 
-    bullets.push(`- **${cleanTitle}** (${result.document.domain}, ${dateLabel}) [${sourceNum}]: ${cleanSummary}`);
+    const pageLabel = result.pageNumber ? `, p. ${result.pageNumber}` : '';
+    bullets.push(`- **${cleanTitle}** (${result.document.domain}${pageLabel}, ${dateLabel}) [${sourceNum}]: ${cleanSummary}`);
     citations.push({
       documentId: result.document.id,
       url: result.document.url,
@@ -105,6 +107,7 @@ export function synthesizeExtractiveAnswer(input: ExtractiveAnswerInput): Ground
       domain: result.document.domain,
       snippet: cleanSummary,
       visitedAt: result.document.lastVisitedAt,
+      pageNumber: result.pageNumber,
     });
   });
 

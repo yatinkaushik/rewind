@@ -57,3 +57,17 @@ for (const file of filesToCopy) {
 }
 
 console.log(`[sync-onnx-assets] Copied ${copied} ONNX runtime assets to public/onnx/`);
+
+// Also copy PDF.js worker locally for strict MV3 CSP compliance (zero remote worker scripts)
+const pdfDestDir = path.join(rootDir, 'public', 'pdf');
+fs.mkdirSync(pdfDestDir, { recursive: true });
+try {
+  const pdfMain = require.resolve('pdfjs-dist/legacy/build/pdf.mjs');
+  const pdfWorkerSrc = path.join(path.dirname(pdfMain), 'pdf.worker.min.mjs');
+  if (fs.existsSync(pdfWorkerSrc)) {
+    fs.copyFileSync(pdfWorkerSrc, path.join(pdfDestDir, 'pdf.worker.min.mjs'));
+    console.log('[sync-onnx-assets] Copied pdf.worker.min.mjs (legacy) to public/pdf/');
+  }
+} catch {
+  console.warn('[sync-onnx-assets] pdfjs-dist not resolved; skipping pdf.worker.min.mjs');
+}

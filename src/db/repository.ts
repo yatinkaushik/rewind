@@ -1,4 +1,4 @@
-import { chunkDocumentText } from '@/capture/chunker';
+import { chunkDocumentText, chunkPdfPages } from '@/capture/chunker';
 import { computeContentHash, computeDocumentId } from '@/capture/hash';
 import { classifyPageCategory } from '@/capture/categorizer';
 import { normalizeDomainRule } from '@/privacy/sensitive-rules';
@@ -31,6 +31,22 @@ export interface UpsertCapturedPageInput {
   originalCharCount: number;
   isTruncated: boolean;
   referrerDomain?: string;
+  visitedAt?: number;
+}
+
+export interface UpsertPdfDocumentInput {
+  normalizedUrl: string;
+  domain: string;
+  title: string;
+  fileName: string;
+  sourceType: 'pdf_file' | 'pdf_url';
+  pages: Array<{ pageNumber: number; text: string }>;
+  pageCount: number;
+  indexedPages: number;
+  fileSizeBytes: number;
+  isScannedLikely: boolean;
+  isTruncated: boolean;
+  originalCharCount: number;
   visitedAt?: number;
 }
 
@@ -255,6 +271,147 @@ export class RewindRepository {
             updatedAt: now,
           };
           await this.db.indexingJobs.put(job);
+        }
+
+        return {
+          documentId,
+          deduplicatedContent: false,
+          enqueuedJobId,
+          chunkCount: chunkRecords.length,
+        };
+      },
+    );
+  }
+
+  /**
+   * Stores an extracted local or public HTTP/HTTPS PDF document with page-numbered chunks,
+   * keyword index entries, and an asynchronous embedding job.
+   */
+  async upsertPdfDocument(input: UpsertPdfDocumentInput): Promise<UpsertCapturedPageResult> {
+    const now = input.visitedAt ?? Date.now();
+    const fullText = input.pages.map((p) => `[Page ${p.pageNumber}]\n${p.text}`).join('\n\n');
+    const contentHash = await computeContentHash(input.title, fullText);
+    const effectiveUrl =
+      input.sourceType === 'pdf_file'
+        ? `local-pdf://${contentHash.slice(0, 16)}/${encodeURIComponent(input.fileName)}`
+        : input.normalizedUrl;
+    const documentId = await computeDocumentId(effectiveUrl);
+
+    return this.db.transaction(
+      'rw',
+      [
+        this.db.documents,
+        this.db.visits,
+        this.db.chunks,
+        this.db.embeddings,
+        this.db.keywordIndex,
+        this.db.indexingJobs,
+      ],
+      async () => {
+        const existing = await this.db.documents.get(documentId);
+
+        await this.db.visits.add({
+          documentId,
+          url: effectiveUrl,
+          domain: input.domain,
+          visitedAt: now,
+          source: input.sourceType,
+        });
+
+        if (existing && existing.contentHash === contentHash && existing.chunkCount > 0) {
+          await this.db.documents.update(documentId, {
+            lastVisitedAt: Math.max(existing.lastVisitedAt, now),
+            visitCount: existing.visitCount + 1,
+            updatedAt: now,
+          });
+          return {
+            documentId,
+            deduplicatedContent: true,
+            chunkCount: existing.chunkCount,
+          };
+        }
+
+        await this.db.chunks.where('documentId').equals(documentId).delete();
+        await this.db.embeddings.where('documentId').equals(documentId).delete();
+        await this.db.keywordIndex.where('documentId').equals(documentId).delete();
+        await this.db.indexingJobs
+          .where('documentId')
+          .equals(documentId)
+          .and((job) => job.status === 'queued' || job.status === 'processing')
+          .modify({ status: 'cancelled', updatedAt: now });
+
+        const rawChunks = chunkPdfPages(input.title, input.pages, {
+          targetTokens: 256,
+          overlapTokens: 32,
+          maxChunksPerDocument: 120,
+        });
+
+        const chunkRecords: ChunkRecord[] = rawChunks.map((c) => ({
+          id: `${documentId}#${c.chunkIndex}`,
+          documentId,
+          chunkIndex: c.chunkIndex,
+          text: c.text,
+          tokenCount: c.tokenCount,
+          charStart: c.charStart,
+          charEnd: c.charEnd,
+          heading: c.heading,
+          pageNumber: c.pageNumber,
+        }));
+
+        const keywordEntries = buildKeywordEntries(documentId, input.title, fullText, input.domain);
+        const wordCount = fullText.trim() ? fullText.trim().split(/\s+/).length : 0;
+
+        const docRecord: DocumentRecord = {
+          id: documentId,
+          url: effectiveUrl,
+          domain: input.domain,
+          title: input.title,
+          description: `PDF · ${input.pageCount} page${input.pageCount === 1 ? '' : 's'}`,
+          text: fullText,
+          category: 'documentation',
+          contentHash,
+          firstVisitedAt: existing ? Math.min(existing.firstVisitedAt, now) : now,
+          lastVisitedAt: existing ? Math.max(existing.lastVisitedAt, now) : now,
+          visitCount: existing ? existing.visitCount + 1 : 1,
+          wordCount,
+          charCount: fullText.length,
+          originalCharCount: input.originalCharCount,
+          isTruncated: input.isTruncated,
+          source: input.sourceType,
+          indexingStatus: chunkRecords.length > 0 ? 'keyword_indexed' : 'metadata_only',
+          chunkCount: chunkRecords.length,
+          embeddedChunkCount: 0,
+          pdfMeta: {
+            pageCount: input.pageCount,
+            indexedPages: input.indexedPages,
+            fileSizeBytes: input.fileSizeBytes,
+            isScannedLikely: input.isScannedLikely,
+          },
+          updatedAt: now,
+        };
+
+        await this.db.documents.put(docRecord);
+        if (chunkRecords.length > 0) {
+          await this.db.chunks.bulkPut(chunkRecords);
+        }
+        if (keywordEntries.length > 0) {
+          await this.db.keywordIndex.bulkPut(keywordEntries);
+        }
+
+        let enqueuedJobId: string | undefined;
+        if (chunkRecords.length > 0) {
+          enqueuedJobId = `job_${documentId}_${contentHash.slice(0, 8)}`;
+          await this.db.indexingJobs.put({
+            id: enqueuedJobId,
+            documentId,
+            type: 'index_document',
+            status: 'queued',
+            attempts: 0,
+            maxAttempts: 4,
+            nextRunAt: now,
+            createdAt: now,
+            updatedAt: now,
+          });
         }
 
         return {

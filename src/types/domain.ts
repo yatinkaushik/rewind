@@ -15,11 +15,18 @@ export type IndexingStatus =
   | 'metadata_only'
   | 'failed';
 
-export type DocumentSource = 'captured' | 'history_import';
+export type DocumentSource = 'captured' | 'history_import' | 'pdf_file' | 'pdf_url';
+
+export interface PdfMetadata {
+  pageCount: number;
+  indexedPages: number;
+  fileSizeBytes: number;
+  isScannedLikely: boolean;
+}
 
 export interface DocumentRecord {
   id: string; // Deterministic hash/id derived from normalized URL
-  url: string; // Sanitized normalized URL
+  url: string; // Sanitized normalized URL (or local_pdf://<hash> for local user files)
   canonicalUrl?: string;
   domain: string;
   title: string;
@@ -39,6 +46,7 @@ export interface DocumentRecord {
   indexingStatus: IndexingStatus;
   chunkCount: number;
   embeddedChunkCount: number;
+  pdfMeta?: PdfMetadata;
   updatedAt: number;
 }
 
@@ -61,6 +69,7 @@ export interface ChunkRecord {
   charStart: number;
   charEnd: number;
   heading?: string;
+  pageNumber?: number;
 }
 
 export interface EmbeddingRecord {
@@ -123,6 +132,7 @@ export interface Citation {
   domain: string;
   snippet: string;
   visitedAt: number;
+  pageNumber?: number;
 }
 
 export interface ChatMessageRecord {
@@ -190,6 +200,7 @@ export interface SearchResult {
   snippet: string;
   matchedTerms: string[];
   matchReasons?: string[];
+  pageNumber?: number;
   matchSource: 'hybrid' | 'keyword' | 'semantic';
 }
 

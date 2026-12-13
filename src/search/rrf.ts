@@ -8,6 +8,7 @@ export interface RrfFusionInput {
   semanticHits: VectorSearchHit[];
   documentsById: Map<string, DocumentRecord>;
   chunkTextById: Map<string, string>;
+  chunkPageById?: Map<string, number | undefined>;
   queryTerms: string[];
   categoryBoosts?: PageCategory[];
   exactPhrases?: string[];
@@ -26,6 +27,7 @@ export interface FusedCandidate {
   snippet: string;
   matchedTerms: string[];
   matchReasons?: string[];
+  pageNumber?: number;
   matchSource: 'hybrid' | 'keyword' | 'semantic';
 }
 
@@ -169,7 +171,25 @@ export function fuseResultsRrf(input: RrfFusionInput): FusedCandidate[] {
       contentRichSignal;
 
     const bestChunkText = sem ? input.chunkTextById.get(sem.hit.bestChunkId) : undefined;
+    let pageNumber = sem ? input.chunkPageById?.get(sem.hit.bestChunkId) : undefined;
     const matchedTerms = kw?.match.matchedTerms ?? [];
+    if (pageNumber === undefined && (doc.source === 'pdf_file' || doc.source === 'pdf_url')) {
+      const searchTerms = matchedTerms.length > 0 ? matchedTerms : input.queryTerms;
+      const bodyL = doc.text.toLowerCase();
+      for (const t of searchTerms) {
+        const pos = bodyL.indexOf(t.toLowerCase());
+        if (pos !== -1) {
+          const before = doc.text.slice(Math.max(0, pos - 2000), pos);
+          const markers = [...before.matchAll(/\[Page (\d+)\]/g)];
+          const last = markers[markers.length - 1];
+          if (last?.[1]) {
+            pageNumber = Number(last[1]);
+            break;
+          }
+        }
+      }
+      if (pageNumber === undefined) pageNumber = 1;
+    }
     const snippet = extractBestSnippet(
       doc,
       bestChunkText,
@@ -197,6 +217,7 @@ export function fuseResultsRrf(input: RrfFusionInput): FusedCandidate[] {
       snippet,
       matchedTerms,
       matchReasons: matchReasons.slice(0, 3),
+      pageNumber,
       matchSource,
     });
   }

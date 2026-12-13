@@ -5,6 +5,7 @@ export interface TextChunk {
   charStart: number;
   charEnd: number;
   heading?: string;
+  pageNumber?: number;
 }
 
 export interface ChunkingOptions {
@@ -214,4 +215,40 @@ export function chunkDocumentText(
   }
 
   return chunks;
+}
+
+/**
+ * Chunks extracted PDF pages separately so every chunk retains its exact 1-based pageNumber.
+ */
+export function chunkPdfPages(
+  title: string,
+  pages: Array<{ pageNumber: number; text: string }>,
+  options: ChunkingOptions = {},
+): TextChunk[] {
+  const maxChunks = options.maxChunksPerDocument ?? 120;
+  const allChunks: TextChunk[] = [];
+
+  for (const page of pages) {
+    if (allChunks.length >= maxChunks) break;
+    const trimmed = page.text.trim();
+    if (!trimmed) continue;
+
+    const remaining = maxChunks - allChunks.length;
+    const pageTitle = allChunks.length === 0 ? title : '';
+    const pageChunks = chunkDocumentText(pageTitle, trimmed, {
+      ...options,
+      maxChunksPerDocument: remaining,
+    });
+
+    for (const c of pageChunks) {
+      allChunks.push({
+        ...c,
+        chunkIndex: allChunks.length,
+        pageNumber: page.pageNumber,
+        heading: c.heading ?? `Page ${page.pageNumber}`,
+      });
+    }
+  }
+
+  return allChunks;
 }

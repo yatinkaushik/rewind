@@ -3,6 +3,7 @@ node_modules/
 .wxt/
 dist/
 public/onnx/
+public/pdf/
 coverage/
 test-results/
 playwright-report/
