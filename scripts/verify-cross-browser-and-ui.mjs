@@ -141,11 +141,24 @@ async function verifyBrowser(name, exePath, baseUrl, captureScreenshots = false)
       await sp.getByText(/Based on 1 matching page/i).waitFor({ timeout: 10_000 });
       await sp.screenshot({ path: path.join(SCREENSHOTS_DIR, 'sidepanel-ask-ai.png') });
 
-      // Timeline screenshot
+      // Topics (Collections) screenshot
+      await sp.getByRole('button', { name: 'Topics' }).click();
+      await sp.getByLabel('New collection name').fill('Shopping & Jacket');
+      await sp.getByRole('button', { name: 'Add', exact: true }).click();
+      await sp.getByText('Shopping & Jacket').waitFor({ timeout: 5000 });
+      await sp.screenshot({ path: path.join(SCREENSHOTS_DIR, 'sidepanel-collections.png') });
+
+      // Timeline + Sessions screenshot
       await sp.getByRole('button', { name: 'Timeline' }).click();
       await sp.getByText('Kubernetes Cluster Networking Guide').waitFor({ timeout: 10_000 });
       await sp.waitForTimeout(150);
       await sp.screenshot({ path: path.join(SCREENSHOTS_DIR, 'sidepanel-timeline.png') });
+
+      await sp.getByRole('button', { name: 'Sessions', exact: true }).click();
+      await sp.getByLabel('Filter browsing sessions').waitFor({ timeout: 5000 });
+      await sp.waitForTimeout(250);
+      await sp.screenshot({ path: path.join(SCREENSHOTS_DIR, 'sidepanel-sessions.png') });
+      await sp.getByRole('button', { name: /^Visits/i }).click();
 
       // Settings screenshot + Dark theme search screenshot
       await sp.getByRole('button', { name: 'Settings' }).click();
@@ -162,7 +175,7 @@ async function verifyBrowser(name, exePath, baseUrl, captureScreenshots = false)
 
     // Verify Timeline has captured pages and excluded /login
     await sp.getByRole('button', { name: 'Timeline' }).click();
-    await sp.getByLabel('Refresh timeline').click();
+    await sp.getByLabel('Refresh timeline or sessions').click();
     const k8sCount = await sp.getByText('Kubernetes Cluster Networking Guide').count();
     const loginCount = await sp.getByText('Sign In').count();
 
@@ -221,3 +234,4 @@ try {
   server.closeAllConnections?.();
   server.close();
 }
+process.exit(0);

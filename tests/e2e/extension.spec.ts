@@ -176,7 +176,7 @@ test.describe('Rewind Chrome MV3 Extension E2E', () => {
       await browsePage.waitForTimeout(1800);
 
       // 4. Verify Timeline contains captured pages and excludes sensitive ones
-      await sidePanel.getByLabel('Refresh timeline').click();
+      await sidePanel.getByLabel(/Refresh timeline/i).click();
       await expect(sidePanel.getByText('Kubernetes Networking Explained')).toBeVisible({ timeout: 10_000 });
       await expect(sidePanel.getByText('Black Denim Jacket — Winter Store')).toBeVisible();
       await expect(sidePanel.getByText('Backend Internship — 50000 Stipend')).toBeVisible();
@@ -208,7 +208,7 @@ test.describe('Rewind Chrome MV3 Extension E2E', () => {
       await browsePage.waitForTimeout(1900);
 
       await sidePanel.getByRole('button', { name: 'Timeline' }).click();
-      await sidePanel.getByLabel('Refresh timeline').click();
+      await sidePanel.getByLabel(/Refresh timeline/i).click();
       await expect(sidePanel.getByText('Paused Mode Page')).toHaveCount(0);
 
       // Resume recording & verify settings persistence

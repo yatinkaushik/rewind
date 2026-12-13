@@ -204,7 +204,7 @@ export function fuseResultsRrf(input: RrfFusionInput): FusedCandidate[] {
     if (titleMatches > 0) matchReasons.push('Title match');
     if (entityHits > 0) matchReasons.push('Entity/domain');
     if (sem && !kw) matchReasons.push('Semantic concept');
-    else if (kw && sem) matchReasons.push('Keyword + semantic');
+    else if (kw && sem) matchReasons.push('Dual match');
     if (timeWindowSignal > 0 && input.softTimeWindow) {
       matchReasons.push(`Opened ${input.softTimeWindow.label}`);
     }

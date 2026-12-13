@@ -13,7 +13,25 @@ Measured inside isolated Chromium (`HeadlessChrome/159.0.0.0`) running the produ
 
 *Engineering takeaway:* Because `all-MiniLM-L6-v2` is a compact 22M-parameter encoder operating on short 16–256 token passages, WASM SIMD executes ~5x faster than WebGPU (which incurs shader dispatch and GPU buffer readback overhead). Rewind therefore selects `wasm` first with `webgpu` fallback.
 
-## 2. Real Chromium IndexedDB Scale Benchmarks
+## 2. Multilingual Real-Model Evaluation (`benchmarks/run-multilingual-eval.mjs`)
+Measured in isolated Chromium WASM across **108 documents** and **34 multilingual queries** (24 primary + 10 held-out across Hindi Devanagari, Hinglish, Hindi->English, English->Hindi, and mixed queries), plus a **25-query English sample** non-regression check, after Session 3 Phase 2 ranking upgrades:
+
+| Model (Chromium WASM) | Corpus / Mode | Recall@1 | Recall@5 | Recall@10 | MRR | nDCG@5 |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: |
+| `all-MiniLM-L6-v2` (~22 MB) | ML 34 — Keyword BM25 | 47.1% | 50.0% | 50.0% | 0.485 | 0.449 |
+| `all-MiniLM-L6-v2` (~22 MB) | ML 34 — Semantic Only | 52.9% | 64.7% | 67.6% | 0.580 | 0.516 |
+| `all-MiniLM-L6-v2` (~22 MB) | ML 34 — **Hybrid + Ranking** | 58.8% | 70.6% | 70.6% | 0.637 | 0.583 |
+| `all-MiniLM-L6-v2` (~22 MB) | ML Held-Out (10) Hybrid | 50.0% | 50.0% | 50.0% | 0.500 | 0.488 |
+| `all-MiniLM-L6-v2` (~22 MB) | English 25 Sample Hybrid | **96.0%** | **100.0%** | **100.0%** | **0.980** | **0.947** |
+| **`multilingual-e5-small`** (~113 MB) | ML 34 — Semantic Only (`query:`/`passage:`) | **91.2%** | 97.1% | **100.0%** | **0.945** | **0.924** |
+| **`multilingual-e5-small`** (~113 MB) | ML 34 — **Hybrid + Ranking** | 82.4% | **100.0%** | **100.0%** | 0.900 | 0.892 |
+| **`multilingual-e5-small`** (~113 MB) | ML Held-Out (10) Hybrid | 70.0% | **100.0%** | **100.0%** | 0.850 | 0.889 |
+| **`multilingual-e5-small`** (~113 MB) | English 25 Sample Hybrid | 92.0% | **100.0%** | **100.0%** | 0.960 | 0.946 |
+
+- **`multilingual-e5-small` WASM Performance:** 108-doc passage embed `5,506 ms`, average query embed `19.2 ms`, offline cached init + query inference (`context.setOffline(true)`): `3,021 ms`, 384-d vectors verified.
+- **Why Hybrid improves Multilingual Recall@5 from `97.1% -> 100.0%`:** Cross-lingual identifiers & numbers (`50000`, `2BHK`, `Sony`, `Rajesh`) are caught by BM25 when semantic rank sits at #6–#10 (`0` top-5 misses across all 34 queries).
+
+## 3. Real Chromium IndexedDB Scale Benchmarks (v0.2.0 Baseline)
 Measured in isolated Chromium (`LevelDB` IndexedDB + `VectorIndexCache`, WebGPU embed path during suite run):
 
 | Dataset Size | Embeddings Source | Ingest Time | Cold Retrieval | Warm Hybrid Retrieval (p50 / p95) | Warm E2E Search w/ WebGPU Embed (p50 / p95) | Storage / JS Heap |
@@ -22,23 +40,13 @@ Measured in isolated Chromium (`LevelDB` IndexedDB + `VectorIndexCache`, WebGPU 
 | **1,000 docs** | Synthetic 384-d scale | 3,151 ms | 50.6 ms | 6.5 / 13.1 ms | 109.7 / 150.5 ms | 31.38 MB / 16.11 MB |
 | **10,000 docs** | Synthetic 384-d scale | 50,304 ms | 364.7 ms | 45.0 / 127.4 ms | 155.5 / 172.0 ms | 74.44 MB / 35.09 MB |
 
-## 3. Real-Model Search Relevance Evaluation (`benchmarks/real-corpus.ts`)
-Measured across **100 documents** (9 categories) and **62 independently authored queries** (36 primary English, 15 held-out English, 5 zero-result queries, 6 Hindi/Hinglish queries) using real `Xenova/all-MiniLM-L6-v2` embeddings:
+## 4. English 100-Doc / 62-Query Real-Model Relevance Evaluation (`benchmarks/real-corpus.ts`)
+Measured across **100 documents** (9 categories) and **51 English queries** (36 primary + 15 held-out) using real `Xenova/all-MiniLM-L6-v2` embeddings:
+- **Keyword Only (BM25):** R@1 `90.2%`, R@5 `94.1%`, MRR `0.913`, nDCG@10 `0.918`.
+- **Semantic Only (`all-MiniLM-L6-v2`):** R@1 `98.0%`, R@5 `100.0%`, MRR `0.987`, nDCG@10 `0.987`.
+- **Hybrid RRF (k=60):** R@1 `96.1%`, **R@5 `100.0%`**, MRR **`0.980`**, nDCG@10 **`0.980`** (Held-out 15 queries: `100.0%` R@1 & R@5, `MRR 1.000`).
 
-### English Overall (51 queries: 36 primary + 15 held-out)
-| Mode | Recall@1 | Recall@5 | Recall@10 | Precision@5 | MRR | nDCG@10 |
-| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| **Keyword Only (BM25)** | 90.2% | 94.1% | 94.1% | 0.200 | 0.913 | 0.918 |
-| **Semantic Only (MiniLM)** | 98.0% | 100.0% | 100.0% | 0.212 | 0.987 | 0.987 |
-| **Hybrid RRF (k=60)** | 96.1% | **100.0%** | **100.0%** | 0.216 | **0.980** | **0.980** |
-| **Hybrid RRF (no recency)** | 96.1% | 100.0% | 100.0% | 0.216 | 0.980 | 0.981 |
-
-- **Primary Split (36 queries):** Keyword R@5 `91.7%` (MRR `0.877`) -> Hybrid R@5 `100.0%` (MRR `0.972`).
-- **Held-out Split (15 queries):** Hybrid R@1 `100.0%`, R@5 `100.0%`, MRR `1.000`, nDCG@10 `1.000`.
-- **Multilingual Hindi/Hinglish (6 queries):** Keyword R@5 `50.0%` (MRR `0.500`), Semantic R@5 `33.3%` (MRR `0.350`), Hybrid R@5 `50.0%` / R@10 `66.7%` (MRR `0.435`). **Limitation:** `all-MiniLM-L6-v2` is English-trained and does not support pure Hindi semantic retrieval reliably.
-- **Zero-Result Behavior (5 unrelated queries):** With initial `minScore: 0.12`, unrelated semantic similarities (`0.165–0.365`) returned 5–10 weak matches. Threshold was raised to `0.22` in `src/search/hybrid-search.ts` to curb weak false semantic matches.
-
-## 4. Isolated Node.js Algorithm Benchmarks (`pnpm bench`)
+## 5. Isolated Node.js Algorithm Benchmarks (`pnpm bench`)
 Measured on Node `v24.14.0` + `fake-indexeddb/auto`:
 - **Extraction (jsdom, 100 runs):** p50 `6.16 ms`, p95 `11.77 ms` | **Chunking:** p50 `0.32 ms`, p95 `0.59 ms`
 - **100 / 1,000 / 10,000 docs (hybrid warm p95):** `9.36 ms` / `27.69 ms` / `102.83 ms`

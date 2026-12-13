@@ -1,6 +1,6 @@
 {
   "name": "rewind-extension",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "description": "Rewind — Privacy-first, local-first AI browser memory extension",
   "type": "module",

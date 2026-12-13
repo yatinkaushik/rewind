@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.3.0] - 2026-12-13
+### Intelligence & Multilingual Upgrade
+- Added optional local `Xenova/multilingual-e5-small` (~113 MB quantized ONNX, MIT base license, 384-d) with `query: ` / `passage: ` prefixes and strict model-isolated vector filtering, raising real Chromium 108-doc / 34-query Hindi & Hinglish Hybrid Recall@5 from **73.5% -> 100.0%** (Held-out 10-query Recall@5 **50.0% -> 100.0%**, MRR **0.900**) while preserving English Recall@5 **100.0%**.
+- Added durable `migrateEmbeddingModel()` queue migration (`reembed_document` jobs) that preserves all documents, visits, settings, and keyword search while re-embedding asynchronously.
+- Upgraded `parseNaturalLanguageQuery()` and `fuseResultsRrf()` with Hinglish & local-timezone date range parsing (`aaj`, `kal`, `parso`, `pichle hafte`, `between YYYY-MM-DD and YYYY-MM-DD`, `before lunch` soft window), quoted exact phrases, entity/domain boosts, query-coverage lexical scaling, calibrated per-model semantic confidence floors, and concise `matchReasons` UI tags.
+
+### New Product Capabilities
+- **PDF Memory Support:** Added local `pdfjs-dist` (`legacy/build` + local `pdf.worker.min.mjs`) extraction for user-selected local `.pdf` files and cookieless public HTTP(S) PDF URLs (`25 MB` / `120 pages` limits), page-numbered chunking & search/Ask AI page citations (`p. N`), password/malformed rejection, scanned-PDF detection, and cascading delete.
+- **Omnibox (`rw`):** Added Chrome omnibox `rw` integration with 110ms debounce, XML-safe suggestion escaping, stale-query cancellation, safe HTTP(S) navigation validation, and `?q=` sidepanel fallback.
+- **Smart Collections & Topic Clustering (Dexie `v3`):** Added `collections` and `collectionItems` tables with manual collections, rename/merge/search-inside support, delete-collection-without-deleting-memories guarantee, and incremental cosine centroid auto-clustering.
+- **Portable Backup & Restore:** Added `rewind-backup` v1 JSON export/import with optional embeddings & conversations, strict prototype-pollution and URL-scheme validation, record caps, import preview, merge/skip policies, and background re-embedding on restore.
+- **Browsing Session Reconstruction:** Added on-demand session reconstruction (`Visits | Sessions` toggle in Timeline) grouping consecutive visits by temporal gaps and domain/semantic continuity with selective multi-tab reopen confirmation.
+
+### Security Audit & Cross-Browser Polish
+- Resolved source audit findings (`docs/CODE_AUDIT.md`): redacted conversation response text excerpts (not only `citations[]`) when source documents are deleted, excluded computed stylesheet `display:none`/`visibility:hidden` and `[role="textbox"]` elements before capture, sanitized `TOGGLE_SITE_RECORDING` settings responses, and cleared content-script timers on `pagehide`.
+- Verified `320px–500px` zero-overflow side panel layouts across Search, Ask AI, Topics, Timeline, Sessions, and Settings, plus automated E2E in Playwright Chromium (`159`), Microsoft Edge (`Edg/159`), and Brave.
+
 ## [0.2.0] - 2026-12-13
 ### Security & Data Integrity
 - Enforced origin-aware cross-context sender authorization (`isAuthorizedSenderForRequest`) restricting webpage content scripts strictly to `CAPTURE_PAGE` and `GET_RECORDING_STATE`.

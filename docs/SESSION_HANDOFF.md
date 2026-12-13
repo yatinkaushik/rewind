@@ -1,23 +1,29 @@
 # Rewind — Session Handoff & Task Tracker
 
-**Last Updated:** 2026-12-13 (Session 3 — Intelligence Upgrade & Product Expansion)  
+**Last Updated:** 2026-12-13 (Session 3 — `v0.3.0` Beta Release Candidate Ready)  
 **Branch:** `main`  
 **Base Verified Release:** `0.2.0` (`e18eb1e`)  
-**Current Milestone:** Session 3 Phase 1 (Multilingual Semantic Search verified)
+**Current Version:** `0.3.0`
 
 ## Session 3 Task Tracker
 
 | Phase | Scope | Status | Verification |
 | :--- | :--- | :--- | :--- |
 | S3 Phase 0 | Independent source audit (`docs/CODE_AUDIT.md`), deleted-memory message redaction, CSS-hidden DOM exclusion, settings sanitization | Completed & committed (`d169c51`) | `typecheck`, `vitest` (33/33), `build` passed |
-| S3 Phase 1 | Multilingual semantic search (`Xenova/multilingual-e5-small` optional ~113 MB model, `query:`/`passage:` prefixes, strict model vector isolation, durable `reembed_document` migration) | Completed & verified | `vitest` (35/35); real Chromium 108-doc/34-query eval: Hindi/Hinglish Hybrid R@5 `73.5% -> 100.0%` (Held-out `50.0% -> 100.0%`), EN-25 R@5 `100.0%`, offline WASM `3589 ms` |
-| S3 Phase 2 | Intelligent search ranking & Hinglish/local-TZ date parsing (`exactPhrases`, entity hints, `softTimeWindow`, query-coverage RRF, calibrated confidence floors, `matchReasons` UI tags) | Completed & verified | `typecheck`, `vitest` (35/35), `build` passed; Chromium eval: EN-25 R@1 `92% -> 96%` (MRR `0.980`), E5 Multilingual nDCG@5 `0.885 -> 0.892`, Held-out R@5 `100%` |
-| S3 Phase 3 | PDF memory support (`pdfjs-dist` local legacy worker, local `.pdf` upload + cookieless public HTTP/S PDF fetch, page citations, scanned-PDF & password guards, cascading delete) | Completed & verified | `typecheck`, `vitest` (37/37 incl. `pdf.test.ts`), `build` (`29.84 MB`), `pnpm audit --prod` (`0` vulns) |
-| S3 Phase 4 | Browser omnibox (`rw`) integration (debounced keyword suggestions, XML escaping, stale-sequence cancellation, safe HTTP URL guard, `?q=` sidepanel fallback) | Completed & verified | `typecheck`, `vitest` (39/39 incl. `omnibox.test.ts`), `build` passed; native address bar needs manual smoke test |
-| S3 Phase 5 | Smart collections & incremental topic clustering (`schema v3` `collections`/`collectionItems`, incremental centroid updates, model-isolated clustering, merge/rename/search-inside UI) | Completed & verified | `typecheck`, `vitest` (41/41 incl. `collections.test.ts`), `build` passed |
-| S3 Phase 6 | Portable versioned backup & restore (`rewind-backup` v1, optional embeddings & chats, prototype-pollution/URL guards, import preview, merge/skip, background re-index queue) | Completed & verified | `typecheck`, `vitest` (43/43 incl. `backup.test.ts`), `build` (`29.98 MB`) passed |
-| S3 Phase 7 | Browsing session reconstruction (temporal gap + domain/semantic continuity, human-readable labels, `Visits | Sessions` UI, selective multi-tab reopen confirmation) | Completed & verified | `typecheck`, `vitest` (44/44 incl. `sessions.test.ts`), `build` (`29.99 MB`) passed |
-| S3 Phase 8–14 | UI polish, optional P2 triage, docs, `v0.3.0` regression & packaging | Pending | — |
+| S3 Phase 1 | Multilingual semantic search (`Xenova/multilingual-e5-small` optional ~113 MB model, `query:`/`passage:` prefixes, strict model vector isolation, durable `reembed_document` migration) | Completed & committed (`067f4f0`) | `vitest` (35/35); real Chromium 108-doc/34-query eval: Hindi/Hinglish Hybrid R@5 `100.0%` (Held-out `100.0%`) |
+| S3 Phase 2 | Intelligent search ranking & Hinglish/local-TZ date parsing (`exactPhrases`, entity hints, `softTimeWindow`, query-coverage RRF, calibrated confidence floors, `matchReasons` UI tags) | Completed & committed (`e071c52`) | `typecheck`, `vitest` (35/35), `build` passed; EN-25 R@1 `92% -> 96%`, E5 ML nDCG@5 `0.892` |
+| S3 Phase 3 | PDF memory support (`pdfjs-dist` local legacy worker, local `.pdf` upload + cookieless public HTTP/S PDF fetch, page citations, scanned-PDF & password guards, cascading delete) | Completed & committed (`f599d21`) | `typecheck`, `vitest` (37/37 incl. `pdf.test.ts`), `build`, `audit` passed |
+| S3 Phase 4 | Browser omnibox (`rw`) integration (debounced keyword suggestions, XML escaping, stale-sequence cancellation, safe HTTP URL guard, `?q=` sidepanel fallback) | Completed & committed (`f53b310`) | `typecheck`, `vitest` (39/39 incl. `omnibox.test.ts`), `build` passed; native address bar needs manual smoke test |
+| S3 Phase 5 | Smart collections & incremental topic clustering (`schema v3` `collections`/`collectionItems`, incremental centroid updates, model-isolated clustering, merge/rename/search-inside UI) | Completed & committed (`b887d9c`) | `typecheck`, `vitest` (41/41 incl. `collections.test.ts`), `build` passed |
+| S3 Phase 6 | Portable versioned backup & restore (`rewind-backup` v1, optional embeddings & chats, prototype-pollution/URL guards, import preview, merge/skip, background re-index queue) | Completed & committed (`fc0cab7`) | `typecheck`, `vitest` (43/43 incl. `backup.test.ts`), `build` passed |
+| S3 Phase 7 | Browsing session reconstruction (temporal gap + domain/semantic continuity, human-readable labels, `Visits | Sessions` UI, selective multi-tab reopen confirmation) | Completed & committed (`eb8cd9a`) | `typecheck`, `vitest` (44/44 incl. `sessions.test.ts`), `build` passed |
+| S3 Phase 8 & 14 | Responsive 320–500px UI checks, cross-browser E2E (Chromium/Edge/Brave), P2 deferral ADRs, docs, `v0.3.0` final regression & packaging | Completed & verified | `typecheck`, `vitest` (44/44), `playwright` (2/2), `audit` (0 vulns), `verify-cross-browser-and-ui.mjs`, `zip` (`7.57 MB`) passed |
+| S3 Phase 9–13 | Optional P2 features (Local Generative LLM, Knowledge Graph, Page Versions, Encrypted Vault, 50k scale) | Deferred intentionally | Documented in `docs/ROADMAP.md` (`LanguageModel` unavailable/absent; Vault requires full encrypted-index ADR) |
+
+## Packaging & Checksum (`v0.3.0`)
+- Unpacked build: `.output/chrome-mv3/` (`29.99 MB`, `background.js` `183.23 kB`, `pdf/pdf.worker.min.mjs` `1.33 MB`)
+- Beta ZIP: `.output/rewind-extension-0.3.0-chrome.zip` (`7.57 MB`)
+- SHA-256: `f946789ee2997d22952598f06def24bcf85db608a3ae0ebfdaab6165d3b4e8e4`
 
 ## Session 2 Historical Task Tracker (`v0.2.0`)
 
