@@ -143,6 +143,19 @@ export const SearchView: React.FC = () => {
     setSelectedIndex(0);
   }, [searchResults]);
 
+  useEffect(() => {
+    const onGlobalKey = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      if (e.key === '/' || ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k')) {
+        e.preventDefault();
+        inputRef.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', onGlobalKey);
+    return () => window.removeEventListener('keydown', onGlobalKey);
+  }, []);
+
   const openUrl = (url: string) => {
     if (!isSafeHttpUrl(url)) return;
     if (typeof chrome !== 'undefined' && chrome.tabs?.create) {
@@ -189,6 +202,8 @@ export const SearchView: React.FC = () => {
   const hasActiveFilters = Boolean(
     searchFilters.dateFrom ||
       searchFilters.domain ||
+      (searchFilters.excludeDomains?.length ?? 0) > 0 ||
+      (searchFilters.sourceType && searchFilters.sourceType !== 'all') ||
       searchFilters.category ||
       searchFilters.collectionId,
   );
@@ -316,6 +331,27 @@ export const SearchView: React.FC = () => {
                     {c.label}
                   </option>
                 ))}
+              </select>
+            </div>
+            <div className="col-span-2">
+              <label className="block text-[11px] text-[var(--rw-text-muted)] mb-1">Source type</label>
+              <select
+                aria-label="Filter by source type"
+                value={searchFilters.sourceType ?? 'all'}
+                onChange={(e) =>
+                  setSearchFilters({
+                    ...searchFilters,
+                    sourceType:
+                      e.target.value === 'all'
+                        ? undefined
+                        : (e.target.value as 'pdf' | 'web'),
+                  })
+                }
+                className="w-full px-2 py-1.5 rounded border border-[var(--rw-border)] bg-[var(--rw-bg)] text-[var(--rw-text)]"
+              >
+                <option value="all">All sources (Web + PDFs)</option>
+                <option value="web">Webpages only (-pdf)</option>
+                <option value="pdf">PDF documents only (type:pdf)</option>
               </select>
             </div>
             <div className="col-span-2 flex gap-2 items-center">

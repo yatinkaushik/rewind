@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.6.0] - 2026-12-15
+### Performance & 100k Scalability
+- **INT8 Scalar Vector Quantization (`src/search/quantization.ts`):** Added symmetric per-vector `int8_q1` quantization (`384B + scale` vs `1,536B` Float32, ~4x smaller vectors on disk & in Vault ciphertext) plus packed contiguous `Int8Array` matrix cache (`VectorIndexCache` up to `120,000` vectors) and optional Stage-2 exact Float32 reranking.
+- **Verified Zero Relevance Loss on Real Production Models:** Chromium WASM eval showed **100.0% top-5 agreement** on 100 English docs / 51 queries (`Xenova/all-MiniLM-L6-v2`: `100.0%` R@5, `0.967` MRR matching Float32 baseline) and **98.8% top-5 agreement** on 108 docs / 34 multilingual queries (`Xenova/multilingual-e5-small`: `97.1%` R@5 semantic, `0.945` MRR matching Float32 baseline).
+- **BM25 & 100,000-Document Chromium Scalability:** Eliminated per-document `Set` allocations (bitmask term coverage) and added bounded LRU `KeywordPostingCache` invalidated on mutations/lock; real Chromium benchmarks dropped warm `p95` to **`28.9 ms` @ 10k**, **`114.0 ms` @ 25k**, **`222.6 ms` @ 50k**, and **`300.2 ms` @ 100k docs** (`46.16 MB` packed vector RAM, `108.65 MB` JS heap), confirming HNSW/ANN is unnecessary up to 100k docs.
+
+### Intelligence & UX Upgrades
+- **Negative Domain & Source Filters (`src/search/query-parser.ts`, `src/search/hybrid-search.ts`):** Added `-domain.tld` / `-site:domain.tld`, `type:pdf` / `in:pdf`, and `-pdf` filters plus Source type selector in Search filters.
+- **Cross-URL Near-Duplicate Suppression (`src/search/rrf.ts`):** Suppresses repeated `canonicalUrl`, identical `contentHash`, and `(domain + title)` print/tracking variants post-ranking.
+- **Collection-Scoped Ask AI & Optional Built-in Chrome AI (`src/ai/local-llm.ts`):** Added topic-scoped **Ask AI** directly from Collections, optional capability-gated Chrome Built-in AI (`LanguageModel` API with untrusted-data framing & automatic `local_extractive` fallback), and `/` / `Ctrl+K` quick focus shortcut.
+
+## [0.5.0] - 2026-12-15
+### Security & Privacy (Encrypted Memory Vault)
+- **Optional Encrypted Memory Vault (`schema v6`, `src/crypto/vault-crypto.ts`, `src/db/vault-manager.ts`):** PBKDF2-SHA256 (`600,000` iter) + AES-GCM-256 master key wrapping, optional one-time 256-bit Recovery Key, HKDF-SHA256 `extractable: false` subkeys (`encKey`, `idxKey`), fresh 96-bit IV + table/ID AAD per record, HMAC-SHA-256 blinded `keywordIndex` & `blockedDomains`.
+- **Fail-Closed Volatile Key Lifecycle:** Unlocked keys live exclusively in service worker RAM; locks automatically on SW sleep, browser restart, inactivity timeout, or manual Lock; wipes UI/vector caches & session API keys; pauses capture/queue/omnibox/search/Ask AI/exports while locked.
+- **Crash-Safe Resumable `v5 -> v6` Migration:** Quota-checked, O(N) `primaryKeys` batched migration with pre-wipe decryption round-trip check, crash recovery (`resumeEncryptMigration`), and reversible `disableVaultAndDecrypt`.
+- **Portable `.rwvault` Encrypted Backups (`src/db/encrypted-backup.ts`):** AES-GCM-256 encrypted export/restore with independent passphrase, full authenticated header AAD, strict KDF/size/depth caps, authenticated preview before commit, and API-key exclusion.
+
 ## [0.4.0] - 2026-12-13
 ### Advanced Memory Intelligence
 - **Context-Aware Conversational Memory (Ask AI):** Added follow-up reference resolution ([src/ai/conversation-context.ts](src/ai/conversation-context.ts)) resolving ordinals (`"the second one"`, `"first result"`), alternatives (`"what about the other company?"`), and anaphora (`"that article"`, `"tell me more"`) against prior citations; bounded prompt history (`<= 8` messages), source deduplication, inline conversation rename (`RENAME_CONVERSATION`), and PDF page citation links (`#page=N`).

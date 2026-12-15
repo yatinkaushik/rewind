@@ -3,6 +3,7 @@ import type { RewindDatabase } from '@/db/schema';
 import { VaultLockedError, type VaultManager } from '@/db/vault-manager';
 import type { CollectionItemRecord, CollectionRecord, DocumentRecord } from '@/types/domain';
 import { tokenizeText } from './tokenizer';
+import { decodeEmbeddingVector } from './quantization';
 import { cosineSimilarityNormalized, normalizeVector } from './vector';
 
 function capitalizeWord(word: string): string {
@@ -115,7 +116,7 @@ export async function assignDocumentToAutoCollection(
   const emb = vault ? await vault.decodeEmbedding(rawEmb) : rawEmb;
   if (emb.vector.byteLength === 0) return null;
 
-  const docVec = new Float32Array(emb.vector);
+  const docVec = decodeEmbeddingVector(emb);
   const threshold = similarityThresholdForModel(emb.model);
   const decodedAutoCols = await Promise.all(
     rawAutoCollections.map((c) => (vault ? vault.decodeCollection(c) : c)),
@@ -196,7 +197,7 @@ export async function assignDocumentToAutoCollection(
     const candEmbs = vault ? await Promise.all(rawCandEmbs.map((e) => vault.decodeEmbedding(e))) : rawCandEmbs;
     const candEmb = candEmbs.find((e) => e.model === emb.model);
     if (!candEmb) continue;
-    const candVec = new Float32Array(candEmb.vector);
+    const candVec = decodeEmbeddingVector(candEmb);
     if (candVec.length !== docVec.length) continue;
     const sim = cosineSimilarityNormalized(docVec, candVec);
     if (sim >= bestPeerScore) {

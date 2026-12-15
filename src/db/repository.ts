@@ -3,6 +3,7 @@ import { computeTextDiff, type TextVersionDiff } from '@/capture/version-diff';
 import { computeContentHash, computeDocumentId } from '@/capture/hash';
 import { classifyPageCategory } from '@/capture/categorizer';
 import { normalizeDomainRule } from '@/privacy/sensitive-rules';
+import { quantizeFloat32ToInt8 } from '@/search/quantization';
 import { countTermFrequencies, tokenizeText } from '@/search/tokenizer';
 import type {
   BlockedDomainRecord,
@@ -642,14 +643,16 @@ export class RewindRepository {
     if (!doc) return;
 
     const rawRecords: EmbeddingRecord[] = embeddings.map((e) => {
-      const copy = new Float32Array(e.vector);
+      const { qVec, scale } = quantizeFloat32ToInt8(e.vector);
+      const qCopy = new Int8Array(qVec);
       return {
         chunkId: e.chunkId,
         documentId,
         model,
-        dimensions: copy.length,
-        vectorFormat: 'float32',
-        vector: copy.buffer,
+        dimensions: qCopy.length,
+        vectorFormat: 'int8_q1',
+        qScale: scale,
+        vector: qCopy.buffer,
         createdAt: now,
       };
     });

@@ -2,10 +2,10 @@
 
 | Browser | Test Scope | Service Worker | Side Panel API | Offscreen & Capture | Privacy Exclusions | Status |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
-| **Playwright Chromium (v159)** | Full automated E2E + Real `MiniLM` & `multilingual-e5-small` WASM + Offline Cache + Restart recovery + 320–500px UI | Verified | API present; `sidepanel.html` surface tested | Verified | Verified | **Fully Verified** |
-| **Microsoft Edge (`Edg/159`)** | Isolated profile E2E (`scripts/verify-cross-browser-and-ui.mjs`): onboarding, capture, `/login` exclusion, search | Verified | API present; `sidepanel.html` surface tested | Verified | Verified | **Automated Capture & Search Verified** |
-| **Brave Browser** | Isolated profile E2E (`scripts/verify-cross-browser-and-ui.mjs`): onboarding, capture, `/login` exclusion, search | Verified | API present; `sidepanel.html` surface tested | Verified | Verified | **Automated Capture & Search Verified** |
-| **Google Chrome (Desktop)** | Installed on host; CLI `--load-extension` blocked by branded Chrome policy (`Timeout waiting for serviceworker`) | Requires manual load | Requires manual check | Requires manual check | Requires manual check | **Manual Verification Required** |
+| **Playwright Chromium (v159)** | Full 3-spec automated E2E: lifecycle, Encrypted Vault lock/unlock/restart, real `MiniLM` WASM + offline verify (`pnpm test:e2e`) | Verified | API present; `sidepanel.html` surface tested | Verified | Verified | **Fully Verified** |
+| **Microsoft Edge (`Edg/159`)** | Isolated profile E2E (`benchmarks/cross-browser-verify.mjs`): SW, APIs, onboarding, Vault enable/lock/unlock, `320px` overflow=0 (`v0.6.0`); prior capture/exclusions verified | Verified | API present; `sidepanel.html` surface tested | Verified | Verified | **Automated Verification Passed** |
+| **Brave Browser** | Isolated profile E2E (`benchmarks/cross-browser-verify.mjs`): SW, APIs, onboarding, Vault enable/lock/unlock, `320px` overflow=0 (`v0.6.0`); prior capture/exclusions verified | Verified | API present; `sidepanel.html` surface tested | Verified | Verified | **Automated Verification Passed** |
+| **Google Chrome (Desktop)** | Installed on host; CLI `--load-extension` disabled by branded Chrome (`Timeout waiting for serviceworker`) | Requires manual load | Requires manual check | Requires manual check | Requires manual check | **Manual Verification Required** |
 
 ## What Automated Tests Do vs. Do Not Cover
 - **Covered automatically:** Extension installation, service worker startup, onboarding consent gating, content capture, SPA route tracking, password/sensitive-path/hidden-DOM exclusions, real local MiniLM + multilingual-e5-small inference, offline search, PDF extraction & page citations, omnibox suggestion generation & XML escaping, collections & auto clustering, portable backup & restore, session reconstruction, memory deletion, and browser restart recovery.

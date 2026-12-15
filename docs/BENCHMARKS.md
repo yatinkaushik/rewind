@@ -61,3 +61,33 @@ Measured across **100 documents** (9 categories) and **51 English queries** (36 
 Measured on Node `v24.14.0` + `fake-indexeddb/auto`:
 - **Extraction (jsdom, 100 runs):** p50 `6.16 ms`, p95 `11.77 ms` | **Chunking:** p50 `0.32 ms`, p95 `0.59 ms`
 - **100 / 1,000 / 10,000 docs (hybrid warm p95):** `9.36 ms` / `27.69 ms` / `102.83 ms`
+
+## 6. v0.6.0 Real-Model INT8 Scalar Quantization Relevance (`benchmarks/run-quantization-eval.mjs`)
+Measured in real isolated Chromium (`HeadlessChrome/159`) comparing Float32 (`1,536 B/vec`), packed symmetric `int8_q1` (`384 B/vec + scale`), and packed INT8 + Stage-2 Float32 reranking across **100 English docs / 51 queries** (`all-MiniLM-L6-v2`) and **108 docs / 34 multilingual queries** (`multilingual-e5-small`):
+
+| Model | Mode | Top-5 Agreement | Recall@1 | Recall@5 | Recall@10 | MRR | Vector Matrix RAM |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `all-MiniLM-L6-v2` | Float32 Baseline | — | 94.1% | 100.0% | 100.0% | 0.967 | 153,600 B |
+| `all-MiniLM-L6-v2` | **INT8 Packed (`int8_q1`)** | **100.0%** | **94.1%** | **100.0%** | **100.0%** | **0.967** | **48,400 B** (incl. meta) |
+| `all-MiniLM-L6-v2` | INT8 + Float32 Rerank | 100.0% | 94.1% | 100.0% | 100.0% | 0.967 | 48,400 B |
+| `multilingual-e5-small` | Float32 Baseline | — | 91.2% | 97.1% | 100.0% | 0.945 | 165,888 B |
+| `multilingual-e5-small` | **INT8 Packed (`int8_q1`)** | **98.8%** | **91.2%** | **97.1%** | **100.0%** | **0.945** | **52,272 B** (incl. meta) |
+| `multilingual-e5-small` | INT8 + Float32 Rerank | — | 91.2% | 97.1% | 100.0% | 0.945 | 52,272 B |
+
+*Takeaway:* `int8_q1` achieves **0.0% relevance degradation** across every measured metric on both real ONNX models while reducing persisted vector size by **~74%** and in-memory vector matrix size by **~4x**.
+
+## 7. v0.6.0 Chromium 100,000-Document & Encrypted Vault Scalability (`benchmarks/run-scale-100k.mjs`)
+Measured in isolated Chromium (`HeadlessChrome/159` + `LevelDB` IndexedDB) using synthetic deterministic 384-d `int8_q1` vectors, `VectorIndexCache`, and `KeywordPostingCache` (plus cold/uncached-BM25 measurement for transparency):
+
+| Synthetic Docs | Vault | Cold Vector Load | Uncached-BM25 P50 | Warm Retrieval (p50 / p95 / p99) | Packed Matrix RAM / IDB Usage / JS Heap |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **1,000** | No | 15.5 ms | 16.6 ms | 4.5 / **6.7** / 8.6 ms | 0.46 / 3.09 / 14.85 MB |
+| **10,000** | No | 228.4 ms | 178.4 ms | 19.2 / **28.9** / 29.3 ms | 4.62 / 34.85 / 17.87 MB |
+| **25,000** | No | 457.4 ms | 300.7 ms | 64.2 / **114.0** / 141.1 ms | 11.54 / 40.45 / 33.85 MB |
+| **50,000** | No | 890.2 ms | 711.5 ms | 137.4 / **222.6** / 237.1 ms | 23.08 / 90.81 / 53.95 MB |
+| **100,000** | No | 1,650.5 ms | 1,124.9 ms | 260.8 / **300.2** / 364.1 ms | 46.16 / 175.49 / 108.65 MB |
+| **1,000** | Yes (AES-GCM) | 69.6 ms | 30.0 ms | 8.3 / **11.1** / 18.1 ms | 0.46 / 12.19 / 16.19 MB |
+| **5,000** | Yes (AES-GCM) | 313.3 ms | 120.7 ms | 12.9 / **24.2** / 41.4 ms | 2.31 / 55.83 / 24.37 MB |
+
+*Vault unlock latency:* `18.2 ms` (1k) / `22.1 ms` (5k) at 100k test KDF iterations (~`110–180 ms` at production `600,000` PBKDF2-SHA256 iterations). Note: `5k` Vault migration (`vaultMigrationMs`) was subsequently refactored in `v0.6.0` from an `O(N^2)` repeated cursor scan (`828s` during initial benchmark capture) to an `O(N)` `primaryKeys` pass (`tests/security/vault.test.ts` verified).
+*ANN Decision:* Because packed INT8 scan reaches **`222.6 ms` p95 @ 50k** (< `250 ms` target) and **`300.2 ms` p95 @ 100k** (< `500 ms` target) with only `46.16 MB` packed vector RAM and 100% exact INT8 scoring, HNSW/ANN indexing is not warranted below 100k documents.

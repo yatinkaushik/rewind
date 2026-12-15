@@ -4,7 +4,7 @@ import { VaultLockedError, type VaultManager } from '@/db/vault-manager';
 import { normalizeDomainRule } from '@/privacy/sensitive-rules';
 import type { DocumentRecord, SearchFilters } from '@/types/domain';
 import type { SearchResponsePayload } from '@/types/messages';
-import { searchBm25 } from './bm25';
+import { searchBm25, type KeywordPostingCache } from './bm25';
 import { parseNaturalLanguageQuery } from './query-parser';
 import { fuseResultsRrf } from './rrf';
 import { tokenizeText } from './tokenizer';
@@ -17,16 +17,23 @@ export interface HybridSearchOptions {
   limit?: number;
   embedQuery?: QueryEmbedderFn;
   vectorCache?: VectorIndexCache;
+  keywordCache?: KeywordPostingCache;
   modelId?: string;
   now?: number;
   vault?: VaultManager;
 }
 
 function mergeFilters(parsed: SearchFilters, explicit?: SearchFilters): SearchFilters {
+  const mergedExclude = [
+    ...(parsed.excludeDomains ?? []),
+    ...(explicit?.excludeDomains ?? []),
+  ].map((d) => normalizeDomainRule(d)).filter(Boolean);
   return {
     dateFrom: explicit?.dateFrom ?? parsed.dateFrom,
     dateTo: explicit?.dateTo ?? parsed.dateTo,
     domain: explicit?.domain ? normalizeDomainRule(explicit.domain) : parsed.domain,
+    excludeDomains: mergedExclude.length > 0 ? Array.from(new Set(mergedExclude)) : undefined,
+    sourceType: explicit?.sourceType ?? parsed.sourceType,
     category: explicit?.category ?? parsed.category,
     collectionId: explicit?.collectionId ?? parsed.collectionId,
   };
@@ -36,6 +43,17 @@ function matchesFilters(doc: DocumentRecord, filters: SearchFilters): boolean {
   if (filters.dateFrom !== undefined && doc.lastVisitedAt < filters.dateFrom) return false;
   if (filters.dateTo !== undefined && doc.lastVisitedAt > filters.dateTo) return false;
   if (filters.category !== undefined && doc.category !== filters.category) return false;
+  if (filters.sourceType === 'pdf' && doc.source !== 'pdf_file' && doc.source !== 'pdf_url') {
+    return false;
+  }
+  if (filters.sourceType === 'web' && (doc.source === 'pdf_file' || doc.source === 'pdf_url')) {
+    return false;
+  }
+  if (filters.excludeDomains?.length) {
+    for (const ex of filters.excludeDomains) {
+      if (doc.domain === ex || doc.domain.endsWith(`.${ex}`)) return false;
+    }
+  }
   if (filters.domain) {
     const target = normalizeDomainRule(filters.domain);
     if (doc.domain !== target && !doc.domain.endsWith(`.${target}`)) return false;
@@ -90,6 +108,12 @@ async function resolveCandidateDocIds(
       await db.documents.where('lastVisitedAt').between(low, high, true, true).toArray(),
       vault,
     );
+  } else if (
+    filters.sourceType === 'pdf' ||
+    filters.sourceType === 'web' ||
+    (filters.excludeDomains?.length ?? 0) > 0
+  ) {
+    candidates = await decodeDocRows(await db.documents.toArray(), vault);
   } else {
     candidates = [];
   }
@@ -126,6 +150,8 @@ export async function executeHybridSearch(
     filters.dateFrom !== undefined ||
     filters.dateTo !== undefined ||
     filters.domain !== undefined ||
+    (filters.excludeDomains?.length ?? 0) > 0 ||
+    (filters.sourceType !== undefined && filters.sourceType !== 'all') ||
     filters.category !== undefined ||
     filters.collectionId !== undefined;
 
@@ -173,7 +199,12 @@ export async function executeHybridSearch(
   }
 
   const [keywordHits, queryVector] = await Promise.all([
-    searchBm25(db, searchText, totalDocCount, { candidateDocIds: filterSet, vault }),
+    searchBm25(db, searchText, totalDocCount, {
+      candidateDocIds: filterSet,
+      vault,
+      topK: limit * 3,
+      cache: options.keywordCache,
+    }),
     options.embedQuery ? options.embedQuery(searchText).catch(() => null) : Promise.resolve(null),
   ]);
 
@@ -189,6 +220,7 @@ export async function executeHybridSearch(
       minScore: modelSpec.minSemanticScore,
       modelId: options.modelId,
       vault,
+      topK: limit * 4,
     });
     usedSemantic = semanticHits.length > 0;
   }

@@ -816,22 +816,42 @@ export const SettingsView: React.FC = () => {
         </label>
       </section>
 
-      {/* Optional Cloud AI (Gemini) */}
+      {/* Optional Local Generative & Cloud AI (Gemini) */}
       <section className="rounded-lg border border-[var(--rw-border)] bg-[var(--rw-surface)] p-3 space-y-2.5">
         <div className="flex items-center justify-between gap-2">
-          <h2 className="text-sm font-semibold">Optional Cloud AI (Gemini)</h2>
+          <h2 className="text-sm font-semibold">Ask AI Engine & Optional Cloud AI</h2>
           {settings.hasGeminiApiKey && (
             <span className="px-2 py-0.5 rounded-full bg-[var(--rw-surface-muted)] text-[10px] font-medium">
               Key configured ({settings.persistGeminiKeyLocally ? 'persistent' : 'session-only'})
             </span>
           )}
         </div>
+
+        <label className="block space-y-1">
+          <span className="text-[11px] text-[var(--rw-text-muted)]">Preferred answer engine</span>
+          <select
+            aria-label="Ask AI provider mode"
+            value={settings.aiMode}
+            onChange={(e) =>
+              void updateSettings({
+                aiMode: e.target.value as 'local_extractive' | 'local_generative' | 'cloud_gemini',
+              })
+            }
+            className="w-full px-2 py-1.5 rounded border border-[var(--rw-border)] bg-[var(--rw-bg)]"
+          >
+            <option value="local_extractive">Local Extractive Synthesis (Default · Zero LLM download)</option>
+            <option value="local_generative">
+              Local Built-in Chrome AI (LanguageModel API · falls back cleanly if unavailable)
+            </option>
+            <option value="cloud_gemini">Optional Cloud Gemini (requires opt-in & API key below)</option>
+          </select>
+        </label>
+
         <p className="text-[11px] text-[var(--rw-text-muted)] leading-relaxed">
-          Disabled by default. If enabled, only your question and top matching sanitized memory
+          Cloud Gemini is disabled by default. If enabled, only your question and top matching sanitized memory
           snippets (up to 5 pages) are sent to Google Gemini when you explicitly submit in Ask AI.
-          Keys default to session-only memory and are cleared when the browser closes unless you
-          opt in to local persistence (IndexedDB is unencrypted beyond OS profile isolation). Keys
-          are always excluded from exports and logs.
+          Keys default to session-only memory and are cleared on Vault lock or browser close unless you
+          opt in to local persistence. Keys are always excluded from exports and logs.
         </p>
 
         <label className="flex items-center gap-2 cursor-pointer">

@@ -56,7 +56,9 @@ export type RuntimeRequest =
       question: string;
       conversationId?: string;
       modeOverride?: AiProviderMode;
+      collectionId?: string;
     }
+  | { type: 'GET_LOCAL_LLM_CAPABILITY' }
   | { type: 'LIST_CONVERSATIONS' }
   | { type: 'GET_CONVERSATION_MESSAGES'; conversationId: string }
   | { type: 'RENAME_CONVERSATION'; conversationId: string; title: string }
@@ -144,6 +146,7 @@ const VALID_TYPES = new Set<string>([
   'SWITCH_EMBEDDING_MODEL',
   'IMPORT_BROWSER_HISTORY',
   'ASK_AI',
+  'GET_LOCAL_LLM_CAPABILITY',
   'LIST_CONVERSATIONS',
   'GET_CONVERSATION_MESSAGES',
   'RENAME_CONVERSATION',
@@ -427,6 +430,10 @@ export function validateRuntimeRequest(raw: unknown): RuntimeRequest | null {
       return { type: 'IMPORT_BROWSER_HISTORY', daysBack };
     }
 
+    case 'GET_LOCAL_LLM_CAPABILITY': {
+      return { type: 'GET_LOCAL_LLM_CAPABILITY' };
+    }
+
     case 'ASK_AI': {
       if (typeof raw.question !== 'string' || raw.question.trim().length === 0 || raw.question.length > MAX_QUERY_CHARS) {
         return null;
@@ -435,8 +442,11 @@ export function validateRuntimeRequest(raw: unknown): RuntimeRequest | null {
         type: 'ASK_AI',
         question: raw.question.trim(),
         conversationId: typeof raw.conversationId === 'string' ? raw.conversationId.slice(0, 128) : undefined,
+        collectionId: typeof raw.collectionId === 'string' ? raw.collectionId.slice(0, 128) : undefined,
         modeOverride:
-          raw.modeOverride === 'local_extractive' || raw.modeOverride === 'cloud_gemini'
+          raw.modeOverride === 'local_extractive' ||
+          raw.modeOverride === 'local_generative' ||
+          raw.modeOverride === 'cloud_gemini'
             ? raw.modeOverride
             : undefined,
       };

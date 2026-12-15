@@ -3,6 +3,7 @@ import type { RewindDatabase } from '@/db/schema';
 import { VaultLockedError, type VaultManager } from '@/db/vault-manager';
 import type { DocumentRecord } from '@/types/domain';
 import { tokenizeText } from './tokenizer';
+import { decodeEmbeddingVector } from './quantization';
 import { cosineSimilarityNormalized } from './vector';
 
 export interface SessionPageEntry {
@@ -126,7 +127,7 @@ export async function reconstructBrowsingSessions(
     : rawEmbs;
   for (const e of embs) {
     if (!embByDoc.has(e.documentId) && e.vector.byteLength > 0) {
-      embByDoc.set(e.documentId, { model: e.model, vec: new Float32Array(e.vector) });
+      embByDoc.set(e.documentId, { model: e.model, vec: decodeEmbeddingVector(e) });
     }
   }
 

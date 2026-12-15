@@ -38,13 +38,16 @@ function renderSafeInlineBold(text: string): React.ReactNode {
 export const AskAiView: React.FC = () => {
   const {
     settings,
+    collections,
     conversations,
     activeConversationId,
+    askCollectionId,
     messages,
     isAsking,
     askError,
     askAi,
     selectConversation,
+    setAskCollectionId,
     renameConversation,
     deleteConversation,
   } = useRewindStore();
@@ -91,7 +94,21 @@ export const AskAiView: React.FC = () => {
               className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--rw-surface-muted)] text-[var(--rw-text)] border border-[var(--rw-border)] font-medium whitespace-nowrap"
             >
               <Cpu className="w-3 h-3 shrink-0" />
-              Local Extractive
+              {settings?.aiMode === 'local_generative' ? 'Local Built-in / Extractive' : 'Local Extractive'}
+            </span>
+          )}
+          {askCollectionId && (
+            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[var(--rw-surface-muted)] border border-[var(--rw-border)] text-[10px] truncate max-w-[130px]">
+              Topic:{' '}
+              {collections.find((c) => c.id === askCollectionId)?.name ?? 'Collection'}
+              <button
+                type="button"
+                onClick={() => setAskCollectionId(null)}
+                aria-label="Clear collection scope"
+                className="text-[var(--rw-text-muted)] hover:text-[var(--rw-text)] cursor-pointer ml-0.5"
+              >
+                ×
+              </button>
             </span>
           )}
         </div>

@@ -1,26 +1,22 @@
-# Beta Launch Draft & Demo Script (Not Published)
+# Rewind Launch Kit (`v0.6.0`)
 
-> **Note:** Draft only for manual review. Do not publish externally without explicit user action.
+## Product Positioning
+- **Name:** Rewind — Privacy-First, Local-First AI Browser Memory
+- **Tagline:** Never lose anything you find online.
+- **Zero Lock-In:** 100% local IndexedDB + WebGPU/WASM embeddings, zero mandatory account, zero mandatory API key, zero mandatory backend.
 
-## LinkedIn Beta Announcement Draft
+## Verified `v0.6.0` Technical Highlights (Measured Facts)
+- **Encrypted Memory Vault (AES-GCM-256 + PBKDF2-SHA256 `600,000` iter):** Optional encryption at rest with domain-separated HKDF subkeys, HMAC-blinded keyword lookup indexes, volatile RAM-only keys (fail-closed lock on restart/SW sleep/inactivity), crash-safe resumable `v5 -> v6` migration, and portable `.rwvault` encrypted backups.
+- **INT8 Scalar Vector Quantization + 100k Scale:** `int8_q1` cuts persisted vector storage by **~74%** (`384 B + scale` vs `1,536 B`) with **0.0% Recall@5 / MRR loss** measured on both `all-MiniLM-L6-v2` (51 queries, `100.0%` R@5) and `multilingual-e5-small` (34 Hindi/Hinglish/English queries, `97.1%` R@5 semantic). Warm hybrid retrieval runs at **`222.6 ms` p95 @ 50k docs** and **`300.2 ms` p95 @ 100k docs** in Chromium.
+- **Complete Memory Workflow:** Privacy-aware capture, PDF page extraction & page citations, Chrome omnibox (`rw`), smart auto-collections, chronological browsing sessions, lightweight local knowledge graph, page change diffs, negative domain filters (`-domain.tld`), Ask AI (local extractive synthesis, capability-gated Chrome Built-in AI, optional opt-in Gemini BYOK).
 
-Built **Rewind (v0.2.0 Beta)** — a privacy-first, local-first AI browser memory extension.
+## Launch Artifacts
+- Unpacked build: `.output/chrome-mv3/` (`30.10 MB`)
+- Zip package: `.output/rewind-extension-0.6.0-chrome.zip` (`7.59 MB`, `7,590,519` bytes)
+- SHA-256: `3660CD0E70E12CE4871C0E94A292F7400856BFA05F95C048F2FEE641DCC3B2EE`
 
-Ordinary browser history only matches URLs and page titles. When you remember *what* you read (*"that black denim jacket under 2000 rupees"*, *"the internship offering a 50k stipend"*, or *"recovering unused virtual disk capacity"*) rather than the exact URL, standard history fails.
-
-How Rewind works under the hood:
-- **100% Local-First Storage:** Webpage text, chunks, BM25 inverted indexes, and 384-d embeddings live inside IndexedDB (Dexie.js).
-- **Local Semantic AI:** Runs `Xenova/all-MiniLM-L6-v2` locally in a Manifest V3 offscreen document via ONNX Runtime Web WASM SIMD (`~24 ms` median query embedding, works completely offline after caching).
-- **Hybrid Retrieval:** Combines BM25 keyword search + dense cosine similarity via Reciprocal Rank Fusion (`k = 60`) with natural-language date and domain parsing (`96.1%` Recall@1 / `100%` Recall@5 on a 100-doc English evaluation set).
-- **Privacy by Default:** Consent-gated capture, automatic exclusion of banking/email/messaging/login/password pages & incognito windows, strict MV3 sender validation, and zero mandatory accounts or API keys.
-
-Looking for beta testers on Chrome, Edge, and Brave! Link to repo & unpacked instructions in comments.
-
----
-
-## 90-Second Demo Script
-1. **0:00–0:15 (Onboarding):** Show the Onboarding tab explaining local IndexedDB storage, automatic sensitive-site exclusions, and one-click model initialization (`Xenova/all-MiniLM-L6-v2`).
-2. **0:15–0:35 (Live Capture & Privacy):** Visit a technical doc and a product listing -> open Side Panel Timeline to show both captured. Visit a login page with a password field -> refresh Timeline to confirm it was skipped.
-3. **0:35–0:55 (Semantic Search Offline):** Disconnect network / show offline badge, search *"inexpensive accommodation close to work"* -> show `Hybrid (Semantic + BM25)` matching *"Affordable rental rooms within commuting distance of the office"*.
-4. **0:55–1:15 (Ask AI):** Ask *"What internship stipend did I see?"* -> show grounded `Local Extractive` summary with clickable `[1]` citation.
-5. **1:15–1:30 (Controls & Deletion):** Pause recording, delete a memory, and show Settings storage budget, blocklist, and JSON export.
+## Install Steps for Beta Testers
+1. Unzip `rewind-extension-0.6.0-chrome.zip` or use `.output/chrome-mv3`.
+2. Open `chrome://extensions` (`edge://extensions` or `brave://extensions`).
+3. Enable **Developer mode -> Load unpacked -> select folder**.
+4. Complete Onboarding to grant consent, then press `Alt+Shift+R` or click the Rewind icon.

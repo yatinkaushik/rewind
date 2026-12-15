@@ -15,12 +15,57 @@ export interface Bm25Options {
   titleWeight?: number;
   candidateDocIds?: Set<string>;
   vault?: VaultManager;
+  topK?: number;
+  cache?: KeywordPostingCache;
+}
+
+/**
+ * Bounded LRU cache of decoded posting lists for hot BM25 query terms.
+ * Invalidated on database mutations or Vault lock so stale/sensitive entries never linger.
+ */
+export class KeywordPostingCache {
+  private readonly map = new Map<string, KeywordIndexEntry[]>();
+  private totalPostings = 0;
+
+  constructor(private readonly maxPostings = 250_000) {}
+
+  invalidate(): void {
+    this.map.clear();
+    this.totalPostings = 0;
+  }
+
+  get(lookupKey: string): KeywordIndexEntry[] | undefined {
+    const val = this.map.get(lookupKey);
+    if (!val) return undefined;
+    // Refresh LRU order
+    this.map.delete(lookupKey);
+    this.map.set(lookupKey, val);
+    return val;
+  }
+
+  set(lookupKey: string, postings: KeywordIndexEntry[]): void {
+    if (postings.length > this.maxPostings) return;
+    const prev = this.map.get(lookupKey);
+    if (prev) {
+      this.totalPostings -= prev.length;
+      this.map.delete(lookupKey);
+    }
+    while (this.totalPostings + postings.length > this.maxPostings && this.map.size > 0) {
+      const oldestKey = this.map.keys().next().value;
+      if (oldestKey === undefined) break;
+      const evicted = this.map.get(oldestKey)!;
+      this.totalPostings -= evicted.length;
+      this.map.delete(oldestKey);
+    }
+    this.map.set(lookupKey, postings);
+    this.totalPostings += postings.length;
+  }
 }
 
 /**
  * Computes BM25 scores over the persisted inverted keywordIndex table.
- * Only reads postings matching query terms (plaintext or HMAC-blinded in vault mode),
- * avoiding full-table scans.
+ * Reads postings per query term in parallel, tracks term coverage via bitmasks
+ * to avoid per-document Set allocations, and supports HMAC-blinded Vault terms.
  */
 export async function searchBm25(
   db: RewindDatabase,
@@ -40,6 +85,7 @@ export async function searchBm25(
   const k1 = options.k1 ?? 1.2;
   const b = options.b ?? 0.75;
   const titleWeight = options.titleWeight ?? 2.2;
+  const candidateFilter = options.candidateDocIds;
 
   const lookupKeys = await Promise.all(
     queryTerms.map(async (term) => ({
@@ -47,55 +93,68 @@ export async function searchBm25(
       lookupKey: vault ? await vault.blindTerm(term) : term,
     })),
   );
-  const plainByLookupKey = new Map(lookupKeys.map((k) => [k.lookupKey, k.plainTerm]));
 
-  // Query each term with IDBKeyRange.only() in parallel instead of a wide anyOf() cursor span
-  const postingsPerTerm = await Promise.all(
-    lookupKeys.map(({ lookupKey }) => db.keywordIndex.where('term').equals(lookupKey).toArray()),
-  );
-  const rawPostings = postingsPerTerm.flat();
-  if (rawPostings.length === 0) return [];
-
-  const postings: KeywordIndexEntry[] = await Promise.all(
-    rawPostings.map(async (p) => {
-      if (p.enc) {
-        if (!vault) throw new VaultLockedError();
-        return vault.decodeKeywordEntry(p);
-      }
-      return p;
+  // Query each term with IDBKeyRange.only() in parallel (hitting bounded LRU cache on warm terms)
+  const rawPerTerm = await Promise.all(
+    lookupKeys.map(async ({ lookupKey }) => {
+      const cached = options.cache?.get(lookupKey);
+      if (cached) return { lookupKey, rows: cached, fromCache: true };
+      const rows = await db.keywordIndex.where('term').equals(lookupKey).toArray();
+      return { lookupKey, rows, fromCache: false };
     }),
   );
 
-  // Group postings by plain term to compute document frequencies (DF)
-  const postingsByTerm = new Map<string, KeywordIndexEntry[]>();
+  const grouped: Array<{ plainTerm: string; postings: KeywordIndexEntry[] }> = [];
   let totalDocLengthSample = 0;
-  const seenDocsForAvg = new Map<string, number>();
+  const seenDocsForAvg = new Set<string>();
 
-  for (const p of postings) {
-    if (options.candidateDocIds && !options.candidateDocIds.has(p.documentId)) {
-      continue;
+  for (let tIdx = 0; tIdx < rawPerTerm.length; tIdx++) {
+    const { lookupKey, rows: rawList, fromCache } = rawPerTerm[tIdx]!;
+    if (rawList.length === 0) continue;
+
+    let decodedList: KeywordIndexEntry[];
+    if (!fromCache && rawList[0]!.enc) {
+      if (!vault) throw new VaultLockedError();
+      decodedList = await Promise.all(
+        rawList.map((p) => (p.enc ? vault.decodeKeywordEntry(p) : p)),
+      );
+    } else {
+      decodedList = rawList;
     }
-    const plainTerm = plainByLookupKey.get(p.term) ?? p.term;
-    const list = postingsByTerm.get(plainTerm);
-    if (list) list.push(p);
-    else postingsByTerm.set(plainTerm, [p]);
+    if (!fromCache && options.cache) {
+      options.cache.set(lookupKey, decodedList);
+    }
 
-    if (!seenDocsForAvg.has(p.documentId)) {
-      seenDocsForAvg.set(p.documentId, p.docLength);
-      totalDocLengthSample += p.docLength;
+    const filtered: KeywordIndexEntry[] = candidateFilter ? [] : decodedList;
+    for (let i = 0; i < decodedList.length; i++) {
+      const p = decodedList[i]!;
+      if (candidateFilter) {
+        if (!candidateFilter.has(p.documentId)) continue;
+        filtered.push(p);
+      }
+      if (!seenDocsForAvg.has(p.documentId)) {
+        seenDocsForAvg.add(p.documentId);
+        totalDocLengthSample += p.docLength;
+      }
+    }
+    if (filtered.length > 0) {
+      grouped.push({ plainTerm: lookupKeys[tIdx]!.plainTerm, postings: filtered });
     }
   }
 
-  if (seenDocsForAvg.size === 0) return [];
+  if (seenDocsForAvg.size === 0 || grouped.length === 0) return [];
   const avgDocLength = Math.max(10, totalDocLengthSample / seenDocsForAvg.size);
 
-  const scores = new Map<string, { score: number; terms: Set<string> }>();
+  const scores = new Map<string, { score: number; mask: number; termCount: number }>();
 
-  for (const [term, termPostings] of postingsByTerm.entries()) {
+  for (let gIdx = 0; gIdx < grouped.length; gIdx++) {
+    const termPostings = grouped[gIdx]!.postings;
     const df = termPostings.length;
     const idf = Math.log(1 + (totalDocCount - df + 0.5) / (df + 0.5));
+    const bit = gIdx < 30 ? 1 << gIdx : 0;
 
-    for (const posting of termPostings) {
+    for (let i = 0; i < termPostings.length; i++) {
+      const posting = termPostings[i]!;
       const effectiveTf = posting.tf + posting.titleTf * titleWeight;
       const dlNorm = 1 - b + b * (posting.docLength / avgDocLength);
       const tfComponent = (effectiveTf * (k1 + 1)) / (effectiveTf + k1 * dlNorm);
@@ -104,24 +163,42 @@ export async function searchBm25(
       const existing = scores.get(posting.documentId);
       if (existing) {
         existing.score += contribution;
-        existing.terms.add(term);
+        if (bit === 0 || (existing.mask & bit) === 0) {
+          existing.mask |= bit;
+          existing.termCount++;
+        }
       } else {
-        scores.set(posting.documentId, { score: contribution, terms: new Set([term]) });
+        scores.set(posting.documentId, { score: contribution, mask: bit, termCount: 1 });
       }
     }
   }
 
-  // Boost documents matching a higher fraction of distinct query terms
-  const results: Bm25Match[] = [];
+  const rankedPairs: Array<{ documentId: string; finalScore: number; mask: number }> = [];
   for (const [documentId, entry] of scores.entries()) {
-    const coverageBonus = 1 + 0.25 * (entry.terms.size / queryTerms.length);
-    results.push({
+    const coverageBonus = 1 + 0.25 * (entry.termCount / queryTerms.length);
+    rankedPairs.push({
       documentId,
-      score: entry.score * coverageBonus,
-      matchedTerms: Array.from(entry.terms),
+      finalScore: entry.score * coverageBonus,
+      mask: entry.mask,
     });
   }
+  rankedPairs.sort((aMatch, bMatch) => bMatch.finalScore - aMatch.finalScore);
 
-  results.sort((a, bMatch) => bMatch.score - a.score);
+  const sliceEnd = options.topK ? Math.min(rankedPairs.length, options.topK) : rankedPairs.length;
+  const results: Bm25Match[] = new Array(sliceEnd);
+  for (let i = 0; i < sliceEnd; i++) {
+    const row = rankedPairs[i]!;
+    const matchedTerms: string[] = [];
+    for (let gIdx = 0; gIdx < Math.min(30, grouped.length); gIdx++) {
+      if ((row.mask & (1 << gIdx)) !== 0) {
+        matchedTerms.push(grouped[gIdx]!.plainTerm);
+      }
+    }
+    results[i] = {
+      documentId: row.documentId,
+      score: row.finalScore,
+      matchedTerms,
+    };
+  }
   return results;
 }

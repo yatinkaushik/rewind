@@ -954,7 +954,7 @@ export class VaultManager {
     // Temporarily operate as unlocked during batch conversion helper calls
     this.cachedState = 'unlocked';
 
-    const BATCH = 25;
+    const BATCH = maxBatchesForTest ? 2 : 400;
     let batchesExecuted = 0;
 
     const updateJournal = async (stage: string, done: number, total: number) => {
@@ -975,56 +975,62 @@ export class VaultManager {
     try {
       const totalDocs = await this.db.documents.count();
 
-      // 1. Documents (verify round-trip decrypt before committing plaintext wipe)
-      while (true) {
+      // 1. Documents (O(N) keyset pass; verify round-trip decrypt before committing plaintext wipe)
+      const plainDocIds = await this.db.documents.filter((d) => !d.enc).primaryKeys();
+      for (let i = 0; i < plainDocIds.length; i += BATCH) {
         if (maxBatchesForTest !== undefined && batchesExecuted >= maxBatchesForTest) {
           this.cachedState = 'migrating_encrypt';
           return;
         }
-        const rows = await this.db.documents.filter((d) => !d.enc).limit(BATCH).toArray();
-        if (rows.length === 0) break;
+        const chunkIds = plainDocIds.slice(i, i + BATCH);
+        const rows = (await this.db.documents.bulkGet(chunkIds)).filter(Boolean) as DocumentRecord[];
+        if (rows.length === 0) continue;
 
         const encoded = await Promise.all(rows.map((r) => this.encodeDocument(r)));
-        for (let i = 0; i < encoded.length; i++) {
-          const check = await this.decodeDocument(encoded[i]!);
-          if (check.url !== rows[i]!.url || check.title !== rows[i]!.title) {
+        for (let j = 0; j < encoded.length; j++) {
+          const check = await this.decodeDocument(encoded[j]!);
+          if (check.url !== rows[j]!.url || check.title !== rows[j]!.title) {
             throw new Error('Vault encryption verification failed for documents batch.');
           }
         }
         await this.db.documents.bulkPut(encoded);
         batchesExecuted++;
-        const doneDocs = await this.db.documents.filter((d) => Boolean(d.enc)).count();
+        const doneDocs = Math.min(totalDocs, totalDocs - plainDocIds.length + i + rows.length);
         await updateJournal('documents', doneDocs, totalDocs);
       }
 
-      // 2. Visits
-      while (true) {
-        const rows = await this.db.visits.filter((v) => !v.enc).limit(BATCH).toArray();
-        if (rows.length === 0) break;
-        const encoded = await Promise.all(rows.map((r) => this.encodeVisit(r)));
-        await this.db.visits.bulkPut(encoded);
-      }
+      // Linear O(N) migration helper over primaryKeys() so already-encrypted rows are never re-scanned
+      const migrateLinear = async <T, PK>(
+        table: {
+          filter: (fn: (r: T) => boolean) => { primaryKeys: () => Promise<PK[]> };
+          bulkGet: (keys: PK[]) => Promise<Array<T | undefined>>;
+          bulkPut: (rows: T[]) => Promise<unknown>;
+        },
+        isPlain: (r: T) => boolean,
+        encode: (r: T) => Promise<T>,
+      ) => {
+        const pks = await table.filter(isPlain).primaryKeys();
+        for (let i = 0; i < pks.length; i += 400) {
+          const rows = (await table.bulkGet(pks.slice(i, i + 400))).filter(Boolean) as T[];
+          if (rows.length > 0) {
+            await table.bulkPut(await Promise.all(rows.map(encode)));
+          }
+        }
+      };
 
-      // 3. Chunks
-      while (true) {
-        const rows = await this.db.chunks.filter((c) => !c.enc).limit(BATCH).toArray();
-        if (rows.length === 0) break;
-        const encoded = await Promise.all(rows.map((r) => this.encodeChunk(r)));
-        await this.db.chunks.bulkPut(encoded);
-      }
+      // 2. Visits, Chunks, Embeddings
+      await migrateLinear(this.db.visits, (v) => !v.enc, (r) => this.encodeVisit(r));
+      await migrateLinear(this.db.chunks, (c) => !c.enc, (r) => this.encodeChunk(r));
+      await migrateLinear(this.db.embeddings, (e) => !e.enc, (r) => this.encodeEmbedding(r));
 
-      // 4. Embeddings
-      while (true) {
-        const rows = await this.db.embeddings.filter((e) => !e.enc).limit(BATCH).toArray();
-        if (rows.length === 0) break;
-        const encoded = await Promise.all(rows.map((r) => this.encodeEmbedding(r)));
-        await this.db.embeddings.bulkPut(encoded);
-      }
-
-      // 5. Keyword Index (replaces plaintext primary key [term+documentId] with blinded [hmac+documentId])
-      while (true) {
-        const rows = await this.db.keywordIndex.filter((k) => !k.enc).limit(BATCH).toArray();
-        if (rows.length === 0) break;
+      // 3. Keyword Index (replaces plaintext primary key [term+documentId] with blinded [hmac+documentId])
+      const plainKwKeys = await this.db.keywordIndex.filter((k) => !k.enc).primaryKeys();
+      for (let i = 0; i < plainKwKeys.length; i += 400) {
+        const keySlice = plainKwKeys.slice(i, i + 400);
+        const rows = (await this.db.keywordIndex.bulkGet(keySlice)).filter(
+          Boolean,
+        ) as KeywordIndexEntry[];
+        if (rows.length === 0) continue;
         const encoded = await Promise.all(rows.map((r) => this.encodeKeywordEntry(r)));
         const oldKeys = rows.map((r) => [r.term, r.documentId] as [string, string]);
         await this.db.transaction('rw', [this.db.keywordIndex], async () => {
@@ -1033,46 +1039,27 @@ export class VaultManager {
         });
       }
 
-      // 6. Collections, CollectionItems, GraphEdges, DocumentVersions, Conversations, Messages, BlockedDomains, Settings
-      while (true) {
-        const rows = await this.db.collections.filter((c) => !c.enc).limit(BATCH).toArray();
-        if (rows.length === 0) break;
-        await this.db.collections.bulkPut(await Promise.all(rows.map((r) => this.encodeCollection(r))));
-      }
-      while (true) {
-        const rows = await this.db.collectionItems.filter((ci) => !ci.enc).limit(BATCH).toArray();
-        if (rows.length === 0) break;
-        await this.db.collectionItems.bulkPut(
-          await Promise.all(rows.map((r) => this.encodeCollectionItem(r))),
-        );
-      }
-      while (true) {
-        const rows = await this.db.graphEdges.filter((g) => !g.enc).limit(BATCH).toArray();
-        if (rows.length === 0) break;
-        await this.db.graphEdges.bulkPut(await Promise.all(rows.map((r) => this.encodeGraphEdge(r))));
-      }
-      while (true) {
-        const rows = await this.db.documentVersions.filter((dv) => !dv.enc).limit(BATCH).toArray();
-        if (rows.length === 0) break;
-        await this.db.documentVersions.bulkPut(
-          await Promise.all(rows.map((r) => this.encodeDocumentVersion(r))),
-        );
-      }
-      while (true) {
-        const rows = await this.db.conversations.filter((c) => !c.enc).limit(BATCH).toArray();
-        if (rows.length === 0) break;
-        await this.db.conversations.bulkPut(
-          await Promise.all(rows.map((r) => this.encodeConversation(r))),
-        );
-      }
-      while (true) {
-        const rows = await this.db.messages.filter((m) => !m.enc).limit(BATCH).toArray();
-        if (rows.length === 0) break;
-        await this.db.messages.bulkPut(await Promise.all(rows.map((r) => this.encodeChatMessage(r))));
-      }
-      while (true) {
-        const rows = await this.db.blockedDomains.filter((b) => !b.enc).limit(BATCH).toArray();
-        if (rows.length === 0) break;
+      // 4. Collections, CollectionItems, GraphEdges, DocumentVersions, Conversations, Messages, BlockedDomains, Settings
+      await migrateLinear(this.db.collections, (c) => !c.enc, (r) => this.encodeCollection(r));
+      await migrateLinear(
+        this.db.collectionItems,
+        (ci) => !ci.enc,
+        (r) => this.encodeCollectionItem(r),
+      );
+      await migrateLinear(this.db.graphEdges, (g) => !g.enc, (r) => this.encodeGraphEdge(r));
+      await migrateLinear(
+        this.db.documentVersions,
+        (dv) => !dv.enc,
+        (r) => this.encodeDocumentVersion(r),
+      );
+      await migrateLinear(this.db.conversations, (c) => !c.enc, (r) => this.encodeConversation(r));
+      await migrateLinear(this.db.messages, (m) => !m.enc, (r) => this.encodeChatMessage(r));
+
+      const plainBlockedKeys = await this.db.blockedDomains.filter((b) => !b.enc).primaryKeys();
+      if (plainBlockedKeys.length > 0) {
+        const rows = (await this.db.blockedDomains.bulkGet(plainBlockedKeys)).filter(
+          Boolean,
+        ) as BlockedDomainRecord[];
         const encoded = await Promise.all(rows.map((r) => this.encodeBlockedDomain(r)));
         const oldPks = rows.map((r) => r.domain);
         await this.db.transaction('rw', [this.db.blockedDomains], async () => {
@@ -1175,60 +1162,51 @@ export class VaultManager {
     const leftKw = await this.db.keywordIndex.filter((k) => Boolean(k.enc)).primaryKeys();
     if (leftKw.length > 0) await this.db.keywordIndex.bulkDelete(leftKw);
 
-    while (true) {
-      const rows = await this.db.visits.filter((r) => Boolean(r.enc)).limit(BATCH).toArray();
-      if (rows.length === 0) break;
-      await this.db.visits.bulkPut(await Promise.all(rows.map((r) => this.decodeVisit(r))));
-    }
-    while (true) {
-      const rows = await this.db.chunks.filter((r) => Boolean(r.enc)).limit(BATCH).toArray();
-      if (rows.length === 0) break;
-      await this.db.chunks.bulkPut(await Promise.all(rows.map((r) => this.decodeChunk(r))));
-    }
-    while (true) {
-      const rows = await this.db.embeddings.filter((r) => Boolean(r.enc)).limit(BATCH).toArray();
-      if (rows.length === 0) break;
-      await this.db.embeddings.bulkPut(await Promise.all(rows.map((r) => this.decodeEmbedding(r))));
-    }
-    while (true) {
-      const rows = await this.db.collections.filter((r) => Boolean(r.enc)).limit(BATCH).toArray();
-      if (rows.length === 0) break;
-      await this.db.collections.bulkPut(await Promise.all(rows.map((r) => this.decodeCollection(r))));
-    }
-    while (true) {
-      const rows = await this.db.collectionItems.filter((r) => Boolean(r.enc)).limit(BATCH).toArray();
-      if (rows.length === 0) break;
-      await this.db.collectionItems.bulkPut(
-        await Promise.all(rows.map((r) => this.decodeCollectionItem(r))),
-      );
-    }
-    while (true) {
-      const rows = await this.db.graphEdges.filter((r) => Boolean(r.enc)).limit(BATCH).toArray();
-      if (rows.length === 0) break;
-      await this.db.graphEdges.bulkPut(await Promise.all(rows.map((r) => this.decodeGraphEdge(r))));
-    }
-    while (true) {
-      const rows = await this.db.documentVersions.filter((r) => Boolean(r.enc)).limit(BATCH).toArray();
-      if (rows.length === 0) break;
-      await this.db.documentVersions.bulkPut(
-        await Promise.all(rows.map((r) => this.decodeDocumentVersion(r))),
-      );
-    }
-    while (true) {
-      const rows = await this.db.conversations.filter((r) => Boolean(r.enc)).limit(BATCH).toArray();
-      if (rows.length === 0) break;
-      await this.db.conversations.bulkPut(
-        await Promise.all(rows.map((r) => this.decodeConversation(r))),
-      );
-    }
-    while (true) {
-      const rows = await this.db.messages.filter((r) => Boolean(r.enc)).limit(BATCH).toArray();
-      if (rows.length === 0) break;
-      await this.db.messages.bulkPut(await Promise.all(rows.map((r) => this.decodeChatMessage(r))));
-    }
-    while (true) {
-      const rows = await this.db.blockedDomains.filter((r) => Boolean(r.enc)).limit(BATCH).toArray();
-      if (rows.length === 0) break;
+    const decryptLinear = async <T, PK>(
+      table: {
+        filter: (fn: (r: T) => boolean) => { primaryKeys: () => Promise<PK[]> };
+        bulkGet: (keys: PK[]) => Promise<Array<T | undefined>>;
+        bulkPut: (rows: T[]) => Promise<unknown>;
+      },
+      isEnc: (r: T) => boolean,
+      decode: (r: T) => Promise<T>,
+    ) => {
+      const pks = await table.filter(isEnc).primaryKeys();
+      for (let i = 0; i < pks.length; i += 400) {
+        const rows = (await table.bulkGet(pks.slice(i, i + 400))).filter(Boolean) as T[];
+        if (rows.length > 0) {
+          await table.bulkPut(await Promise.all(rows.map(decode)));
+        }
+      }
+    };
+
+    await decryptLinear(this.db.visits, (r) => Boolean(r.enc), (r) => this.decodeVisit(r));
+    await decryptLinear(this.db.chunks, (r) => Boolean(r.enc), (r) => this.decodeChunk(r));
+    await decryptLinear(this.db.embeddings, (r) => Boolean(r.enc), (r) => this.decodeEmbedding(r));
+    await decryptLinear(this.db.collections, (r) => Boolean(r.enc), (r) => this.decodeCollection(r));
+    await decryptLinear(
+      this.db.collectionItems,
+      (r) => Boolean(r.enc),
+      (r) => this.decodeCollectionItem(r),
+    );
+    await decryptLinear(this.db.graphEdges, (r) => Boolean(r.enc), (r) => this.decodeGraphEdge(r));
+    await decryptLinear(
+      this.db.documentVersions,
+      (r) => Boolean(r.enc),
+      (r) => this.decodeDocumentVersion(r),
+    );
+    await decryptLinear(
+      this.db.conversations,
+      (r) => Boolean(r.enc),
+      (r) => this.decodeConversation(r),
+    );
+    await decryptLinear(this.db.messages, (r) => Boolean(r.enc), (r) => this.decodeChatMessage(r));
+
+    const encBlockedPks = await this.db.blockedDomains.filter((r) => Boolean(r.enc)).primaryKeys();
+    if (encBlockedPks.length > 0) {
+      const rows = (await this.db.blockedDomains.bulkGet(encBlockedPks)).filter(
+        Boolean,
+      ) as BlockedDomainRecord[];
       const decoded = await Promise.all(rows.map((r) => this.decodeBlockedDomain(r)));
       const oldPks = rows.map((r) => r.domain);
       await this.db.transaction('rw', [this.db.blockedDomains], async () => {

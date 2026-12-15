@@ -30,7 +30,7 @@ export default defineConfig({
     short_name: 'Rewind',
     description:
       'Never lose anything you find online. Privacy-first, local-first AI search and conversational memory for your browsing.',
-    version: '0.5.0',
+    version: '0.6.0',
     permissions: ['storage', 'unlimitedStorage', 'sidePanel', 'offscreen', 'tabs', 'alarms'],
     optional_permissions: ['history'],
     host_permissions: ['http://*/*', 'https://*/*'],

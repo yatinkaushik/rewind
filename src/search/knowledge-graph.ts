@@ -3,6 +3,7 @@ import type { RewindDatabase } from '@/db/schema';
 import { VaultLockedError, type VaultManager } from '@/db/vault-manager';
 import type { DocumentRecord, GraphEdgeRecord, RelatedMemoryItem } from '@/types/domain';
 import { tokenizeText } from './tokenizer';
+import { decodeEmbeddingVector } from './quantization';
 import { cosineSimilarityNormalized } from './vector';
 
 const MAX_EDGES_PER_DOC = 8;
@@ -174,7 +175,7 @@ export async function updateKnowledgeGraphForDocument(
 
   // Batch load first embedding per candidate strictly matching srcEmb.model
   const candVecMap = new Map<string, Float32Array>();
-  const srcVec = srcEmb && srcEmb.vector.byteLength > 0 ? new Float32Array(srcEmb.vector) : null;
+  const srcVec = srcEmb && srcEmb.vector.byteLength > 0 ? decodeEmbeddingVector(srcEmb) : null;
   if (srcEmb && srcVec) {
     const rawCandEmbs = await db.embeddings.where('documentId').anyOf(boundedCandIds).toArray();
     const decodedCandEmbs = vault
@@ -183,10 +184,10 @@ export async function updateKnowledgeGraphForDocument(
     for (const ce of decodedCandEmbs) {
       if (
         ce.model === srcEmb.model &&
-        ce.vector.byteLength === srcEmb.vector.byteLength &&
+        ce.dimensions === srcEmb.dimensions &&
         !candVecMap.has(ce.documentId)
       ) {
-        candVecMap.set(ce.documentId, new Float32Array(ce.vector));
+        candVecMap.set(ce.documentId, decodeEmbeddingVector(ce));
       }
     }
   }

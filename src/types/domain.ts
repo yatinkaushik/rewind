@@ -214,7 +214,7 @@ export interface ChatMessageRecord {
 }
 
 export type ThemePreference = 'system' | 'light' | 'dark';
-export type AiProviderMode = 'local_extractive' | 'cloud_gemini';
+export type AiProviderMode = 'local_extractive' | 'local_generative' | 'cloud_gemini';
 
 export interface RewindSettings {
   id: 'singleton';
@@ -279,6 +279,8 @@ export interface SearchFilters {
   dateFrom?: number;
   dateTo?: number;
   domain?: string;
+  excludeDomains?: string[];
+  sourceType?: 'all' | 'pdf' | 'web';
   category?: PageCategory;
   collectionId?: string;
 }

@@ -228,5 +228,28 @@ export function fuseResultsRrf(input: RrfFusionInput): FusedCandidate[] {
       b.document.lastVisitedAt - a.document.lastVisitedAt ||
       a.document.id.localeCompare(b.document.id),
   );
-  return fused;
+
+  // Cross-URL near-duplicate suppression: collapse identical canonicalUrl, contentHash,
+  // or identical (domain + normalized title) variants after ranking while retaining top hit.
+  const seenCanon = new Set<string>();
+  const seenHashes = new Set<string>();
+  const seenTitleDomain = new Set<string>();
+  const deduped: FusedCandidate[] = [];
+
+  for (const item of fused) {
+    const d = item.document;
+    const canon = d.canonicalUrl?.trim().toLowerCase();
+    const hash = d.contentHash && d.text.length > 80 ? d.contentHash : '';
+    const titleKey = d.title.trim().length > 6 ? `${d.domain}|${d.title.trim().toLowerCase()}` : '';
+
+    if ((canon && seenCanon.has(canon)) || (hash && seenHashes.has(hash)) || (titleKey && seenTitleDomain.has(titleKey))) {
+      continue;
+    }
+    if (canon) seenCanon.add(canon);
+    if (hash) seenHashes.add(hash);
+    if (titleKey) seenTitleDomain.add(titleKey);
+    deduped.push(item);
+  }
+
+  return deduped;
 }

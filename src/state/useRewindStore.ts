@@ -55,6 +55,7 @@ interface RewindState {
   // Ask AI state
   conversations: ConversationRecord[];
   activeConversationId: string | null;
+  askCollectionId: string | null;
   messages: ChatMessageRecord[];
   isAsking: boolean;
   askError: string | null;
@@ -117,7 +118,8 @@ interface RewindState {
   deleteDocument: (documentId: string) => Promise<void>;
   warmupEmbeddings: () => Promise<void>;
   switchEmbeddingModel: (modelId: string) => Promise<{ requeuedDocuments: number }>;
-  askAi: (question: string, modeOverride?: AiProviderMode) => Promise<void>;
+  askAi: (question: string, modeOverride?: AiProviderMode, collectionId?: string) => Promise<void>;
+  setAskCollectionId: (collectionId: string | null) => void;
   selectConversation: (conversationId: string | null) => Promise<void>;
   renameConversation: (conversationId: string, title: string) => Promise<void>;
   deleteConversation: (conversationId: string) => Promise<void>;
@@ -163,6 +165,7 @@ export const useRewindStore = create<RewindState>((set, get) => ({
 
   conversations: [],
   activeConversationId: null,
+  askCollectionId: null,
   messages: [],
   isAsking: false,
   askError: null,
@@ -457,13 +460,17 @@ export const useRewindStore = create<RewindState>((set, get) => ({
     return res.migration;
   },
 
-  askAi: async (question, modeOverride) => {
+  setAskCollectionId: (collectionId) => set({ askCollectionId: collectionId }),
+
+  askAi: async (question, modeOverride, collectionIdOverride) => {
+    const scopedCollectionId = collectionIdOverride ?? get().askCollectionId ?? undefined;
     set({ isAsking: true, askError: null });
     try {
       const res = await sendRuntimeMessage<AskAiResponsePayload>({
         type: 'ASK_AI',
         question,
         conversationId: get().activeConversationId ?? undefined,
+        collectionId: scopedCollectionId,
         modeOverride,
       });
       const conversations = await sendRuntimeMessage<ConversationRecord[]>({

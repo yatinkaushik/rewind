@@ -32,6 +32,7 @@ export const CollectionsView: React.FC = () => {
     syncAutoCollections,
     updateSettings,
     setSearchFilters,
+    setAskCollectionId,
     setActiveTab,
     runSearch,
   } = useRewindStore();
@@ -85,14 +86,27 @@ export const CollectionsView: React.FC = () => {
               <ArrowLeft className="w-3.5 h-3.5" />
               All collections
             </button>
-            <button
-              type="button"
-              onClick={() => handleSearchInCollection(activeCollection.id)}
-              className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-[var(--rw-border)] bg-[var(--rw-bg)] text-[11px] font-medium hover:bg-[var(--rw-surface-muted)] cursor-pointer"
-            >
-              <Search className="w-3 h-3" />
-              Search inside
-            </button>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setAskCollectionId(activeCollection.id);
+                  setActiveTab('ask');
+                }}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-[var(--rw-border)] bg-[var(--rw-bg)] text-[11px] font-medium hover:bg-[var(--rw-surface-muted)] cursor-pointer"
+              >
+                <Sparkles className="w-3 h-3" />
+                Ask AI
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSearchInCollection(activeCollection.id)}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-[var(--rw-border)] bg-[var(--rw-bg)] text-[11px] font-medium hover:bg-[var(--rw-surface-muted)] cursor-pointer"
+              >
+                <Search className="w-3 h-3" />
+                Search inside
+              </button>
+            </div>
           </div>
 
           <div className="flex items-center justify-between gap-2">

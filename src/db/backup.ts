@@ -4,6 +4,7 @@ import { computeContentHash, computeDocumentId } from '@/capture/hash';
 import { isSafeHttpUrl } from '@/lib/url-guard';
 import { normalizeDomainRule } from '@/privacy/sensitive-rules';
 import { countTermFrequencies, tokenizeText } from '@/search/tokenizer';
+import { decodeEmbeddingVector } from '@/search/quantization';
 import { normalizeVector } from '@/search/vector';
 import type {
   BlockedDomainRecord,
@@ -255,7 +256,7 @@ export async function createPortableBackup(
       documentId: e.documentId,
       model: e.model,
       dimensions: e.dimensions,
-      vector: Array.from(new Float32Array(e.vector)),
+      vector: Array.from(decodeEmbeddingVector(e)),
     }));
   }
 

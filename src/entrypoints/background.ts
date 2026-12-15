@@ -5,6 +5,10 @@ import {
 } from '@/ai/conversation-context';
 import { synthesizeExtractiveAnswer } from '@/ai/extractive-qa';
 import { generateGeminiGroundedAnswer } from '@/ai/gemini-adapter';
+import {
+  generateLocalLlmGroundedAnswer,
+  probeLocalGenerativeCapability,
+} from '@/ai/local-llm';
 import { buildOmniboxSuggestions, resolveOmniboxTargetUrl } from '@/search/omnibox';
 import { parseAndPreviewBackup, restorePortableBackup } from '@/db/backup';
 import {
@@ -18,6 +22,7 @@ import { getDb } from '@/db/schema';
 import { evaluatePagePrivacy } from '@/privacy/sensitive-rules';
 import { sanitizeAndNormalizeUrl } from '@/privacy/url-sanitizer';
 import { syncAutoCollections } from '@/search/clustering';
+import { KeywordPostingCache } from '@/search/bm25';
 import { executeHybridSearch } from '@/search/hybrid-search';
 import { getRelatedMemories } from '@/search/knowledge-graph';
 import { reconstructBrowsingSessions } from '@/search/sessions';
@@ -71,6 +76,12 @@ export default defineBackground(() => {
   const db = getDb();
   const repo = new RewindRepository(db);
   const vectorCache = new VectorIndexCache();
+  const keywordCache = new KeywordPostingCache();
+
+  function invalidateSearchCaches(): void {
+    vectorCache.invalidate();
+    keywordCache.invalidate();
+  }
 
   function broadcastVaultStatus(): void {
     chrome.runtime
@@ -84,7 +95,7 @@ export default defineBackground(() => {
   }
 
   repo.vault.onLock(() => {
-    vectorCache.invalidate();
+    invalidateSearchCaches();
     void setSessionGeminiKey(undefined);
     broadcastVaultStatus();
   });
@@ -159,7 +170,7 @@ export default defineBackground(() => {
       const settings = await repo.getSettings();
       const texts = chunks.map((c) => c.text);
       const result = await embedTextsViaOffscreen(texts, settings.embeddingModel);
-      vectorCache.invalidate();
+      invalidateSearchCaches();
       return result;
     },
     { concurrency: 1, staleLockMs: 45_000, baseBackoffMs: 2_500 },
@@ -211,7 +222,7 @@ export default defineBackground(() => {
           repo.vault.checkInactivityLock();
           if (!repo.vault.isLockedOrMigrating()) {
             const { deletedCount } = await repo.enforceRetentionAndBudget();
-            if (deletedCount > 0) vectorCache.invalidate();
+            if (deletedCount > 0) invalidateSearchCaches();
           }
         })();
       }
@@ -317,7 +328,7 @@ export default defineBackground(() => {
             const res = await repo.vault.enableVaultWithMigration(req.password, {
               includeRecoveryKey: req.includeRecoveryKey ?? true,
             });
-            vectorCache.invalidate();
+            invalidateSearchCaches();
             broadcastVaultStatus();
             sendResponse({ ok: true, data: res } satisfies RuntimeResponse);
             return;
@@ -329,7 +340,7 @@ export default defineBackground(() => {
               curState === 'migrating_encrypt'
                 ? await repo.vault.resumeEncryptMigration(req.password)
                 : await repo.vault.unlock(req.password);
-            vectorCache.invalidate();
+            invalidateSearchCaches();
             broadcastVaultStatus();
             void queue.processAvailableJobs(10);
             sendResponse({ ok: true, data: status } satisfies RuntimeResponse);
@@ -351,7 +362,7 @@ export default defineBackground(() => {
 
           case 'DISABLE_VAULT': {
             const status = await repo.vault.disableVaultAndDecrypt(req.password);
-            vectorCache.invalidate();
+            invalidateSearchCaches();
             broadcastVaultStatus();
             sendResponse({ ok: true, data: status } satisfies RuntimeResponse);
             return;
@@ -362,7 +373,7 @@ export default defineBackground(() => {
               req.recoveryKey,
               req.newPassword,
             );
-            vectorCache.invalidate();
+            invalidateSearchCaches();
             broadcastVaultStatus();
             sendResponse({ ok: true, data: status } satisfies RuntimeResponse);
             return;
@@ -407,7 +418,7 @@ export default defineBackground(() => {
               } satisfies RuntimeResponse);
               return;
             }
-            vectorCache.invalidate();
+            invalidateSearchCaches();
             void queue.processAvailableJobs(20);
             sendResponse({ ok: true, data: result } satisfies RuntimeResponse);
             return;
@@ -427,7 +438,7 @@ export default defineBackground(() => {
               includeConversations: req.includeConversations ?? true,
               vault: repo.vault,
             });
-            vectorCache.invalidate();
+            invalidateSearchCaches();
             void queue.processAvailableJobs(20);
             sendResponse({ ok: true, data: result } satisfies RuntimeResponse);
             return;
@@ -481,7 +492,7 @@ export default defineBackground(() => {
 
           case 'SWITCH_EMBEDDING_MODEL': {
             const migration = await repo.migrateEmbeddingModel(req.modelId);
-            vectorCache.invalidate();
+            invalidateSearchCaches();
             const hasOffscreen = await ensureOffscreenDocument();
             if (hasOffscreen) {
               const res = (await chrome.runtime.sendMessage({
@@ -689,7 +700,7 @@ export default defineBackground(() => {
               referrerDomain: req.payload.referrerDomain,
             });
 
-            vectorCache.invalidate();
+            invalidateSearchCaches();
             // Trigger background embedding asynchronously without blocking content script response
             void queue.processAvailableJobs(5);
             sendResponse({ ok: true, data: { skipped: false, ...upsertResult } } satisfies RuntimeResponse);
@@ -731,7 +742,7 @@ export default defineBackground(() => {
               isTruncated: p.isTruncated,
               originalCharCount: p.originalCharCount,
             });
-            vectorCache.invalidate();
+            invalidateSearchCaches();
             void queue.processAvailableJobs(5);
             sendResponse({ ok: true, data: upsertResult } satisfies RuntimeResponse);
             return;
@@ -743,6 +754,7 @@ export default defineBackground(() => {
               explicitFilters: req.filters,
               limit: req.limit ?? 20,
               vectorCache,
+              keywordCache,
               modelId: settings.embeddingModel,
               vault: repo.vault,
               embedQuery: async (query) => {
@@ -774,7 +786,7 @@ export default defineBackground(() => {
 
           case 'DELETE_DOCUMENT': {
             const deleted = await repo.deleteDocumentCascade(req.documentId);
-            if (deleted) vectorCache.invalidate();
+            if (deleted) invalidateSearchCaches();
             sendResponse({ ok: true, data: { deleted } } satisfies RuntimeResponse);
             return;
           }
@@ -784,7 +796,7 @@ export default defineBackground(() => {
             if (req.resetSettings) {
               await setSessionGeminiKey(undefined);
             }
-            vectorCache.invalidate();
+            invalidateSearchCaches();
             sendResponse({ ok: true, data: true } satisfies RuntimeResponse);
             return;
           }
@@ -805,7 +817,7 @@ export default defineBackground(() => {
           }
 
           case 'TRIGGER_QUEUE_PROCESSING': {
-            vectorCache.invalidate();
+            invalidateSearchCaches();
             const result = await queue.processAvailableJobs(20);
             sendResponse({ ok: true, data: result } satisfies RuntimeResponse);
             return;
@@ -866,6 +878,12 @@ export default defineBackground(() => {
             return;
           }
 
+          case 'GET_LOCAL_LLM_CAPABILITY': {
+            const cap = await probeLocalGenerativeCapability();
+            sendResponse({ ok: true, data: cap } satisfies RuntimeResponse);
+            return;
+          }
+
           case 'ASK_AI': {
             const settings = await repo.getSettings();
             const conversationId = req.conversationId ?? `conv_${crypto.randomUUID()}`;
@@ -876,8 +894,10 @@ export default defineBackground(() => {
             const followUp = resolveFollowUpQuery(req.question, priorMessages);
 
             const searchRes = await executeHybridSearch(db, followUp.retrievalQuery, {
+              explicitFilters: req.collectionId ? { collectionId: req.collectionId } : undefined,
               limit: 8,
               vectorCache,
+              keywordCache,
               modelId: settings.embeddingModel,
               vault: repo.vault,
               embedQuery: async (query) => {
@@ -922,22 +942,39 @@ export default defineBackground(() => {
               effectiveMode === 'cloud_gemini' &&
               settings.cloudOptInConfirmed &&
               Boolean(effectiveApiKey);
+            const tryLocalGen = !useGemini && effectiveMode === 'local_generative';
 
-            const generated = useGemini
-              ? await generateGeminiGroundedAnswer({
-                  apiKey: effectiveApiKey!,
-                  model: settings.geminiModel,
-                  question: req.question,
-                  retrievedResults: candidateResults,
-                  priorMessages,
-                })
-              : synthesizeExtractiveAnswer({
-                  question: req.question,
-                  retrievedResults: candidateResults,
-                  priorMessages,
-                  preferredDocumentIds: followUp.preferredDocumentIds,
-                  resolvedReferenceLabel: followUp.resolvedReferenceLabel,
-                });
+            let actualResponseMode: ChatMessageRecord['mode'] = 'local_extractive';
+            let generated: { answer: string; citations: ChatMessageRecord['citations']; insufficientEvidence: boolean };
+
+            if (useGemini) {
+              actualResponseMode = 'cloud_gemini';
+              generated = await generateGeminiGroundedAnswer({
+                apiKey: effectiveApiKey!,
+                model: settings.geminiModel,
+                question: req.question,
+                retrievedResults: candidateResults,
+                priorMessages,
+              });
+            } else if (tryLocalGen) {
+              const localOut = await generateLocalLlmGroundedAnswer({
+                question: req.question,
+                retrievedResults: candidateResults,
+                priorMessages,
+                preferredDocumentIds: followUp.preferredDocumentIds,
+                resolvedReferenceLabel: followUp.resolvedReferenceLabel,
+              });
+              actualResponseMode = localOut.usedGenerative ? 'local_generative' : 'local_extractive';
+              generated = localOut;
+            } else {
+              generated = synthesizeExtractiveAnswer({
+                question: req.question,
+                retrievedResults: candidateResults,
+                priorMessages,
+                preferredDocumentIds: followUp.preferredDocumentIds,
+                resolvedReferenceLabel: followUp.resolvedReferenceLabel,
+              });
+            }
 
             const now = Date.now();
             const userMsg: ChatMessageRecord = {
@@ -945,7 +982,7 @@ export default defineBackground(() => {
               conversationId,
               role: 'user',
               content: req.question,
-              mode: useGemini ? 'cloud_gemini' : 'local_extractive',
+              mode: actualResponseMode,
               citations: [],
               createdAt: now,
             };
@@ -954,7 +991,7 @@ export default defineBackground(() => {
               conversationId,
               role: 'assistant',
               content: generated.answer,
-              mode: useGemini ? 'cloud_gemini' : 'local_extractive',
+              mode: actualResponseMode,
               citations: generated.citations,
               insufficientEvidence: generated.insufficientEvidence,
               createdAt: now + 1,
@@ -1023,7 +1060,7 @@ export default defineBackground(() => {
 
           case 'DELETE_COLLECTION': {
             await repo.deleteCollection(req.collectionId, Boolean(req.deleteMemories));
-            if (req.deleteMemories) vectorCache.invalidate();
+            if (req.deleteMemories) invalidateSearchCaches();
             sendResponse({ ok: true, data: true } satisfies RuntimeResponse);
             return;
           }

@@ -120,7 +120,29 @@ export function parseNaturalLanguageQuery(
     }
   });
 
-  // 2. Explicit site:<domain> or on/from <domain.tld>
+  // 2a. Negative domain exclusions (-site:domain.tld or -domain.tld) & source filters (type:pdf / -pdf)
+  const excludedDomains: string[] = [];
+  working = working.replace(
+    /(?:^|\s)-(?:site:)?([a-z0-9.-]+\.[a-z]{2,})(?=\s|$)/gi,
+    (_full, dom: string) => {
+      const norm = normalizeDomainRule(dom);
+      if (norm && !excludedDomains.includes(norm)) excludedDomains.push(norm);
+      return ' ';
+    },
+  );
+  if (excludedDomains.length > 0) {
+    extractedFilters.excludeDomains = excludedDomains;
+  }
+
+  if (/\b(?:type:pdf|in:pdf|pdf\s+only|from\s+pdf)\b/i.test(working)) {
+    extractedFilters.sourceType = 'pdf';
+    working = working.replace(/\b(?:type:pdf|in:pdf|pdf\s+only|from\s+pdf)\b/gi, ' ');
+  } else if (/(?:^|\s)-pdf(?=\s|$)/i.test(working)) {
+    extractedFilters.sourceType = 'web';
+    working = working.replace(/(?:^|\s)-pdf(?=\s|$)/gi, ' ');
+  }
+
+  // 2b. Explicit site:<domain> or on/from <domain.tld>
   const siteMatch = working.match(/\bsite:([a-z0-9.-]+\.[a-z]{2,})\b/i);
   if (siteMatch?.[1]) {
     extractedFilters.domain = normalizeDomainRule(siteMatch[1]);

@@ -243,4 +243,87 @@ test.describe('Rewind Chrome MV3 Extension E2E', () => {
       }
     }
   });
+
+  test('encrypted vault E2E: enable vault in settings, lock hides UI & pauses capture, restart stays locked, unlock restores search', async () => {
+    const { server, baseUrl } = await startFixtureServer();
+    const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rewind-e2e-vault-'));
+
+    try {
+      const s1 = await launchWithIsolatedProfile(userDataDir);
+      const onboarding = await s1.context.newPage();
+      await onboarding.goto(`chrome-extension://${s1.extensionId}/onboarding.html`, {
+        waitUntil: 'domcontentloaded',
+      });
+      await onboarding.getByRole('button', { name: /Enable Rewind & Start/i }).click();
+      await expect(onboarding.getByText('Rewind is ready')).toBeVisible();
+      await onboarding.close();
+
+      // Capture page before enabling vault
+      const tab1 = await s1.context.newPage();
+      await tab1.goto(`${baseUrl}/article-k8s`, { waitUntil: 'networkidle' });
+      await tab1.waitForTimeout(1900);
+
+      const panel = await s1.context.newPage();
+      await panel.goto(`chrome-extension://${s1.extensionId}/sidepanel.html`, {
+        waitUntil: 'domcontentloaded',
+      });
+
+      // Enable Encrypted Vault in Settings UI
+      await panel.getByRole('navigation', { name: 'Primary navigation' }).getByRole('button', { name: 'Settings' }).click();
+      await panel.getByLabel('New vault password').fill('E2EVaultPass!99');
+      await panel.getByLabel('Confirm vault password').fill('E2EVaultPass!99');
+      await panel.getByRole('button', { name: 'Enable Encrypted Vault' }).click();
+
+      await expect(panel.getByText('Save Your One-Time Recovery Key')).toBeVisible({ timeout: 25_000 });
+      await panel.getByRole('button', { name: 'I Saved It' }).click();
+
+      // Manual Lock via header button
+      await panel.getByRole('button', { name: 'Lock Encrypted Vault' }).click();
+      await expect(panel.getByText('Rewind Vault is Locked')).toBeVisible();
+
+      // Capture must pause while locked
+      await tab1.goto(`${baseUrl}/paused-test`, { waitUntil: 'networkidle' });
+      await tab1.waitForTimeout(1800);
+
+      await s1.context.close();
+
+      // Browser restart MUST remain locked
+      const s2 = await launchWithIsolatedProfile(userDataDir);
+      const panel2 = await s2.context.newPage();
+      await panel2.goto(`chrome-extension://${s2.extensionId}/sidepanel.html`, {
+        waitUntil: 'domcontentloaded',
+      });
+      await expect(panel2.getByText('Rewind Vault is Locked')).toBeVisible({ timeout: 10_000 });
+
+      // Wrong password fails cleanly; right password unlocks
+      await panel2.getByLabel('Vault password').fill('WrongPass123');
+      await panel2.getByRole('button', { name: 'Unlock Vault' }).click();
+      await expect(panel2.getByRole('alert')).toBeVisible({ timeout: 10_000 });
+
+      await panel2.getByLabel('Vault password').fill('E2EVaultPass!99');
+      await panel2.getByRole('button', { name: 'Unlock Vault' }).click();
+      await expect(
+        panel2.getByRole('navigation', { name: 'Primary navigation' }).getByRole('button', { name: 'Search' }),
+      ).toBeVisible({ timeout: 15_000 });
+
+      // Search finds previously encrypted Kubernetes article, excludes locked-time visit
+      await panel2.getByLabel('Search browsing memories').fill('Kubernetes');
+      await panel2.getByRole('main').getByRole('button', { name: 'Search', exact: true }).click();
+      await expect(
+        panel2.getByRole('heading', { name: 'Kubernetes Networking Explained' }),
+      ).toBeVisible({ timeout: 10_000 });
+
+      await panel2.getByRole('button', { name: 'Timeline' }).click();
+      await expect(panel2.getByText('Paused Mode Page')).toHaveCount(0);
+
+      await s2.context.close();
+    } finally {
+      server.close();
+      try {
+        fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 });
+      } catch {
+        // Ignore transient Windows lock
+      }
+    }
+  });
 });

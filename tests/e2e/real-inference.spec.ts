@@ -226,11 +226,19 @@ test.describe('Phase 1 — Real Local AI Inference & Offline Verification', () =
                   const embReq = tx.objectStore('embeddings').getAll();
                   tx.oncomplete = () => {
                     const docs = docsReq.result as Array<{ indexingStatus: string }>;
-                    const embs = embReq.result as Array<{ dimensions: number; vector: ArrayBuffer }>;
+                    const embs = embReq.result as Array<{
+                      dimensions: number;
+                      vectorFormat?: 'float32' | 'int8_q1';
+                      qScale?: number;
+                      vector: ArrayBuffer;
+                    }>;
                     let dimsOk = embs.length > 0;
                     let normalizedOk = embs.length > 0;
-                    for (const e of embs) {
-                      const arr = new Float32Array(e.vector);
+                    for (const e of embReq.result as typeof embs) {
+                      const arr =
+                        e.vectorFormat === 'int8_q1'
+                          ? Array.from(new Int8Array(e.vector)).map((v) => v * (e.qScale ?? 1 / 127))
+                          : Array.from(new Float32Array(e.vector));
                       if (e.dimensions !== 384 || arr.length !== 384) dimsOk = false;
                       let sq = 0;
                       for (let i = 0; i < arr.length; i++) {
@@ -238,7 +246,7 @@ test.describe('Phase 1 — Real Local AI Inference & Offline Verification', () =
                         sq += arr[i]! * arr[i]!;
                       }
                       const norm = Math.sqrt(sq);
-                      if (Math.abs(norm - 1) > 1e-3) normalizedOk = false;
+                      if (Math.abs(norm - 1) > 0.02) normalizedOk = false;
                     }
                     resolve({
                       docs: docs.length,
