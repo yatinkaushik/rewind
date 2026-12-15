@@ -104,9 +104,11 @@ function isAllowedMemoryUrl(url: string): boolean {
 }
 
 function hasUnsafeProtoKeys(obj: unknown, depth = 0): boolean {
-  if (depth > 8 || !obj || typeof obj !== 'object') return false;
+  if (depth > 16) return true;
+  if (!obj || typeof obj !== 'object') return false;
   if (Array.isArray(obj)) {
-    for (let i = 0; i < Math.min(obj.length, 50); i++) {
+    const cap = Math.min(obj.length, 200_000);
+    for (let i = 0; i < cap; i++) {
       if (hasUnsafeProtoKeys(obj[i], depth + 1)) return true;
     }
     return false;
@@ -645,7 +647,7 @@ export function parseAndPreviewBackup(rawJsonText: string): BackupPreviewSummary
 
   const rawSettings =
     obj.settings && typeof obj.settings === 'object' ? (obj.settings as Record<string, unknown>) : {};
-  const { geminiApiKey: _stripped, ...restSettings } = rawSettings;
+  const { geminiApiKey: _stripped, enc: _dropEnc, ...restSettings } = rawSettings;
 
   const payload: PortableBackupPayload = {
     format: BACKUP_FORMAT,
@@ -719,9 +721,11 @@ export async function restorePortableBackup(
   } = {},
 ): Promise<RestoreBackupResult> {
   const vault = options.vault;
+  let startVaultEpoch: number | undefined;
   if (vault) {
     await vault.ensureSynced();
     vault.assertReadable();
+    startVaultEpoch = vault.getLockEpoch();
   }
   const mode = options.mode ?? 'merge';
   let restoredDocuments = 0;
@@ -756,6 +760,9 @@ export async function restorePortableBackup(
 
   const totalDocs = payload.documents.length;
   for (let i = 0; i < totalDocs; i++) {
+    if (vault && startVaultEpoch !== undefined) {
+      vault.assertUnlockedEpoch(startVaultEpoch);
+    }
     if (options.signal?.aborted) {
       return {
         restoredDocuments,

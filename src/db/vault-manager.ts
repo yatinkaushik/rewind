@@ -97,9 +97,28 @@ export class VaultManager {
   private migrationProgress: VaultStatusPayload['migrationProgress'] | undefined;
   private syncedOnce = false;
   private migrationInFlight = false;
+  private lockEpoch = 0;
+  private lifecycleChain: Promise<unknown> = Promise.resolve();
   private readonly lockListeners = new Set<(reason?: string) => void>();
 
   constructor(private readonly db: RewindDatabase) {}
+
+  private withLifecycleLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.lifecycleChain.then(fn, fn);
+    this.lifecycleChain = run.catch(() => undefined);
+    return run;
+  }
+
+  getLockEpoch(): number {
+    return this.lockEpoch;
+  }
+
+  assertUnlockedEpoch(expectedEpoch: number): void {
+    this.assertReadable();
+    if (this.lockEpoch !== expectedEpoch) {
+      throw new VaultLockedError('Vault session changed during operation.');
+    }
+  }
 
   async ensureSynced(): Promise<void> {
     if (!this.syncedOnce) {
@@ -215,6 +234,7 @@ export class VaultManager {
   }
 
   lock(reason = 'manual'): VaultStatusPayload {
+    this.lockEpoch++;
     this.keys = null;
     if (this.cachedState === 'unlocked') {
       this.cachedState = 'locked';
@@ -247,69 +267,79 @@ export class VaultManager {
   }
 
   async unlock(password: string): Promise<VaultStatusPayload> {
-    await this.syncStateFromDb();
-    if (this.cachedState === 'migrating_encrypt') {
-      return this.resumeEncryptMigration(password);
-    }
-    if (this.cachedState === 'migrating_decrypt') {
-      return this.resumeDecryptMigration(password);
-    }
-    if (this.cachedState === 'unconfigured') {
+    return this.withLifecycleLock(async () => {
+      await this.syncStateFromDb();
+      if (this.cachedState === 'migrating_encrypt') {
+        return this.resumeEncryptMigrationInternal(password);
+      }
+      if (this.cachedState === 'migrating_decrypt') {
+        return this.resumeDecryptMigrationInternal(password);
+      }
+      if (this.cachedState === 'unconfigured') {
+        return this.getStatus();
+      }
+      const header = await this.readHeader();
+      const { keys } = await unwrapVaultWithPassword(header, password);
+      this.lockEpoch++;
+      this.keys = keys;
+      this.cachedState = 'unlocked';
+      this.lastLockedReason = undefined;
+      this.touchActivity();
       return this.getStatus();
-    }
-    const header = await this.readHeader();
-    const { keys } = await unwrapVaultWithPassword(header, password);
-    this.keys = keys;
-    this.cachedState = 'unlocked';
-    this.lastLockedReason = undefined;
-    this.touchActivity();
-    return this.getStatus();
+    });
   }
 
   async recoverWithKeyAndResetPassword(
     recoveryKey: string,
     newPassword: string,
   ): Promise<VaultStatusPayload> {
-    await this.syncStateFromDb();
-    const header = await this.readHeader();
-    const { keys, recoveredMasterCopy } = await unwrapVaultWithRecoveryKey(header, recoveryKey);
-    try {
-      const updatedHeader = await rewrapMasterWithNewPassword(
-        header,
-        recoveredMasterCopy,
-        newPassword,
-      );
+    return this.withLifecycleLock(async () => {
+      await this.syncStateFromDb();
+      const header = await this.readHeader();
+      const { keys, recoveredMasterCopy } = await unwrapVaultWithRecoveryKey(header, recoveryKey);
+      try {
+        const updatedHeader = await rewrapMasterWithNewPassword(
+          header,
+          recoveredMasterCopy,
+          newPassword,
+        );
+        await this.db.schemaMeta.put({
+          key: VAULT_META_HEADER,
+          value: JSON.stringify(updatedHeader),
+          updatedAt: Date.now(),
+        });
+        this.lockEpoch++;
+        this.keys = keys;
+        if (this.cachedState === 'migrating_encrypt') {
+          await this.runEncryptMigrationLoop(keys);
+        } else {
+          this.cachedState = 'unlocked';
+        }
+        this.lastLockedReason = undefined;
+        this.touchActivity();
+        return this.getStatus();
+      } finally {
+        zeroFill(recoveredMasterCopy);
+      }
+    });
+  }
+
+  async changePassword(oldPassword: string, newPassword: string): Promise<VaultStatusPayload> {
+    return this.withLifecycleLock(async () => {
+      await this.syncStateFromDb();
+      const header = await this.readHeader();
+      const { updatedHeader, keys } = await rewrapVaultPassword(header, oldPassword, newPassword);
       await this.db.schemaMeta.put({
         key: VAULT_META_HEADER,
         value: JSON.stringify(updatedHeader),
         updatedAt: Date.now(),
       });
+      this.lockEpoch++;
       this.keys = keys;
-      if (this.cachedState === 'migrating_encrypt') {
-        await this.runEncryptMigrationLoop(keys);
-      } else {
-        this.cachedState = 'unlocked';
-      }
-      this.lastLockedReason = undefined;
+      this.cachedState = 'unlocked';
       this.touchActivity();
       return this.getStatus();
-    } finally {
-      zeroFill(recoveredMasterCopy);
-    }
-  }
-
-  async changePassword(oldPassword: string, newPassword: string): Promise<VaultStatusPayload> {
-    const header = await this.readHeader();
-    const { updatedHeader, keys } = await rewrapVaultPassword(header, oldPassword, newPassword);
-    await this.db.schemaMeta.put({
-      key: VAULT_META_HEADER,
-      value: JSON.stringify(updatedHeader),
-      updatedAt: Date.now(),
     });
-    this.keys = keys;
-    this.cachedState = 'unlocked';
-    this.touchActivity();
-    return this.getStatus();
   }
 
   // ---- Per-table deterministic record codecs (no-op when unconfigured) ----
@@ -882,67 +912,76 @@ export class VaultManager {
       maxBatchesBeforeAbortForTest?: number;
     } = {},
   ): Promise<{ status: VaultStatusPayload; recoveryKey?: string }> {
-    await this.syncStateFromDb();
-    if (this.cachedState !== 'unconfigured') {
-      throw new Error(`Vault cannot be enabled from state "${this.cachedState}".`);
-    }
-
-    // Check browser storage quota headroom before staging encryption (~20% temporary overhead margin)
-    if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
-      try {
-        const est = await navigator.storage.estimate();
-        if (
-          typeof est.quota === 'number' &&
-          typeof est.usage === 'number' &&
-          est.quota > 0 &&
-          est.quota - est.usage < 2 * 1024 * 1024
-        ) {
-          throw new Error('Insufficient browser storage quota remaining to safely migrate vault.');
-        }
-      } catch (err) {
-        if (err instanceof Error && err.message.includes('Insufficient')) throw err;
+    return this.withLifecycleLock(async () => {
+      await this.syncStateFromDb();
+      if (this.cachedState !== 'unconfigured') {
+        throw new Error(`Vault cannot be enabled from state "${this.cachedState}".`);
       }
-    }
 
-    const { header, keys, recoveryKeyFormatted } = await createVaultHeader(password, {
-      iterations: options.iterations,
-      includeRecoveryKey: options.includeRecoveryKey,
+      // Check browser storage quota headroom before staging encryption (~20% temporary overhead margin)
+      if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
+        try {
+          const est = await navigator.storage.estimate();
+          if (
+            typeof est.quota === 'number' &&
+            typeof est.usage === 'number' &&
+            est.quota > 0 &&
+            est.quota - est.usage < 2 * 1024 * 1024
+          ) {
+            throw new Error('Insufficient browser storage quota remaining to safely migrate vault.');
+          }
+        } catch (err) {
+          if (err instanceof Error && err.message.includes('Insufficient')) throw err;
+        }
+      }
+
+      const { header, keys, recoveryKeyFormatted } = await createVaultHeader(password, {
+        iterations: options.iterations,
+        includeRecoveryKey: options.includeRecoveryKey,
+      });
+
+      const totalDocs = await this.db.documents.count();
+      const now = Date.now();
+      await this.db.transaction('rw', [this.db.schemaMeta], async () => {
+        await this.db.schemaMeta.bulkPut([
+          { key: VAULT_META_HEADER, value: JSON.stringify(header), updatedAt: now },
+          { key: VAULT_META_STATE, value: 'migrating_encrypt', updatedAt: now },
+          {
+            key: VAULT_META_JOURNAL,
+            value: JSON.stringify({
+              target: 'encrypt',
+              stage: 'starting',
+              done: 0,
+              total: totalDocs,
+              startedAt: now,
+            } satisfies MigrationJournal),
+            updatedAt: now,
+          },
+        ]);
+      });
+
+      this.lockEpoch++;
+      this.cachedState = 'migrating_encrypt';
+      this.hasRecoveryKey = Boolean(recoveryKeyFormatted);
+      this.keys = keys;
+      await this.runEncryptMigrationLoop(keys, options.maxBatchesBeforeAbortForTest);
+
+      return {
+        status: this.getStatus(),
+        recoveryKey: recoveryKeyFormatted,
+      };
     });
-
-    const totalDocs = await this.db.documents.count();
-    const now = Date.now();
-    await this.db.transaction('rw', [this.db.schemaMeta], async () => {
-      await this.db.schemaMeta.bulkPut([
-        { key: VAULT_META_HEADER, value: JSON.stringify(header), updatedAt: now },
-        { key: VAULT_META_STATE, value: 'migrating_encrypt', updatedAt: now },
-        {
-          key: VAULT_META_JOURNAL,
-          value: JSON.stringify({
-            target: 'encrypt',
-            stage: 'starting',
-            done: 0,
-            total: totalDocs,
-            startedAt: now,
-          } satisfies MigrationJournal),
-          updatedAt: now,
-        },
-      ]);
-    });
-
-    this.cachedState = 'migrating_encrypt';
-    this.hasRecoveryKey = Boolean(recoveryKeyFormatted);
-    this.keys = keys;
-    await this.runEncryptMigrationLoop(keys, options.maxBatchesBeforeAbortForTest);
-
-    return {
-      status: this.getStatus(),
-      recoveryKey: recoveryKeyFormatted,
-    };
   }
 
   async resumeEncryptMigration(password: string): Promise<VaultStatusPayload> {
+    return this.withLifecycleLock(() => this.resumeEncryptMigrationInternal(password));
+  }
+
+  private async resumeEncryptMigrationInternal(password: string): Promise<VaultStatusPayload> {
+    await this.syncStateFromDb();
     const header = await this.readHeader();
     const { keys } = await unwrapVaultWithPassword(header, password);
+    this.lockEpoch++;
     this.keys = keys;
     await this.runEncryptMigrationLoop(keys);
     return this.getStatus();
@@ -982,8 +1021,12 @@ export class VaultManager {
       // 1. Documents (O(N) keyset pass; verify round-trip decrypt before committing plaintext wipe)
       const plainDocIds = await this.db.documents.filter((d) => !d.enc).primaryKeys();
       for (let i = 0; i < plainDocIds.length; i += BATCH) {
+        if (!this.keys) {
+          throw new VaultLockedError('Vault was locked during migration.');
+        }
         if (maxBatchesForTest !== undefined && batchesExecuted >= maxBatchesForTest) {
           this.cachedState = 'migrating_encrypt';
+          this.keys = null;
           return;
         }
         const chunkIds = plainDocIds.slice(i, i + BATCH);
@@ -1015,6 +1058,7 @@ export class VaultManager {
       ) => {
         const pks = await table.filter(isPlain).primaryKeys();
         for (let i = 0; i < pks.length; i += 400) {
+          if (!this.keys) throw new VaultLockedError('Vault was locked during migration.');
           const rows = (await table.bulkGet(pks.slice(i, i + 400))).filter(Boolean) as T[];
           if (rows.length > 0) {
             await table.bulkPut(await Promise.all(rows.map(encode)));
@@ -1097,7 +1141,11 @@ export class VaultManager {
       this.touchActivity();
     } catch (err) {
       this.cachedState = prevState === 'unconfigured' ? 'migrating_encrypt' : prevState;
-      if (!prevKeys) this.keys = keys;
+      if (this.cachedState !== 'unlocked') {
+        this.keys = null;
+      } else if (!this.keys && prevKeys) {
+        this.keys = prevKeys;
+      }
       throw err;
     } finally {
       this.migrationInFlight = false;
@@ -1105,22 +1153,31 @@ export class VaultManager {
   }
 
   async resumeDecryptMigration(password: string): Promise<VaultStatusPayload> {
+    return this.withLifecycleLock(() => this.resumeDecryptMigrationInternal(password));
+  }
+
+  private async resumeDecryptMigrationInternal(password: string): Promise<VaultStatusPayload> {
+    await this.syncStateFromDb();
     const header = await this.readHeader();
     const { keys } = await unwrapVaultWithPassword(header, password);
+    this.lockEpoch++;
     return this.runDecryptMigrationLoop(keys);
   }
 
   async disableVaultAndDecrypt(password: string): Promise<VaultStatusPayload> {
-    await this.syncStateFromDb();
-    if (this.cachedState === 'unconfigured') return this.getStatus();
-    const header = await this.readHeader();
-    const { keys } = await unwrapVaultWithPassword(header, password);
-    await this.db.schemaMeta.put({
-      key: VAULT_META_STATE,
-      value: 'migrating_decrypt',
-      updatedAt: Date.now(),
+    return this.withLifecycleLock(async () => {
+      await this.syncStateFromDb();
+      if (this.cachedState === 'unconfigured') return this.getStatus();
+      const header = await this.readHeader();
+      const { keys } = await unwrapVaultWithPassword(header, password);
+      this.lockEpoch++;
+      await this.db.schemaMeta.put({
+        key: VAULT_META_STATE,
+        value: 'migrating_decrypt',
+        updatedAt: Date.now(),
+      });
+      return this.runDecryptMigrationLoop(keys);
     });
-    return this.runDecryptMigrationLoop(keys);
   }
 
   private async runDecryptMigrationLoop(keys: DerivedVaultKeys): Promise<VaultStatusPayload> {
@@ -1129,14 +1186,18 @@ export class VaultManager {
     this.migrationInFlight = true;
 
     try {
+      const BATCH = 400;
 
-    const BATCH = 25;
-
-    // 1. Documents + rebuild plaintext keywordIndex cleanly from decrypted docs
-    const encryptedDocs = await this.db.documents.filter((d) => Boolean(d.enc)).toArray();
-    for (let i = 0; i < encryptedDocs.length; i += BATCH) {
-      const slice = encryptedDocs.slice(i, i + BATCH);
-      const plainDocs = await Promise.all(slice.map((r) => this.decodeDocument(r)));
+      // 1. Documents (O(N) keyset pass) + rebuild plaintext keywordIndex cleanly from decrypted docs
+      const encDocIds = await this.db.documents.filter((d) => Boolean(d.enc)).primaryKeys();
+      for (let i = 0; i < encDocIds.length; i += BATCH) {
+        if (!this.keys) {
+          throw new VaultLockedError('Vault was locked during decryption.');
+        }
+        const slice = (await this.db.documents.bulkGet(encDocIds.slice(i, i + BATCH))).filter(
+          Boolean,
+        ) as DocumentRecord[];
+        const plainDocs = await Promise.all(slice.map((r) => this.decodeDocument(r)));
       const newKwRows: KeywordIndexEntry[] = [];
       for (const doc of plainDocs) {
         const titleCounts = countTermFrequencies(tokenizeText(doc.title));
@@ -1182,6 +1243,7 @@ export class VaultManager {
     ) => {
       const pks = await table.filter(isEnc).primaryKeys();
       for (let i = 0; i < pks.length; i += 400) {
+        if (!this.keys) throw new VaultLockedError('Vault was locked during decryption.');
         const rows = (await table.bulkGet(pks.slice(i, i + 400))).filter(Boolean) as T[];
         if (rows.length > 0) {
           await table.bulkPut(await Promise.all(rows.map(decode)));
@@ -1237,17 +1299,30 @@ export class VaultManager {
       await this.db.schemaMeta.delete(VAULT_META_JOURNAL);
     });
 
+    this.lockEpoch++;
     this.keys = null;
     this.cachedState = 'unconfigured';
     this.hasRecoveryKey = false;
     this.migrationProgress = undefined;
     return this.getStatus();
+    } catch (err) {
+      this.keys = null;
+      this.cachedState = 'migrating_decrypt';
+      throw err;
     } finally {
       this.migrationInFlight = false;
     }
   }
 
   async inspectUnencryptedRecordsCount(): Promise<number> {
+    const settingsRow = await this.db.settings.get('singleton');
+    const settingsLeaks =
+      settingsRow &&
+      (!settingsRow.enc ||
+        Boolean(settingsRow.geminiApiKey) ||
+        settingsRow.perSiteDisabledDomains.length > 0)
+        ? 1
+        : 0;
     const counts = await Promise.all([
       this.db.documents.filter((r) => !r.enc || r.text.length > 0 || r.url.length > 0).count(),
       this.db.visits.filter((r) => !r.enc || r.url.length > 0 || r.visitedAt > 0).count(),
@@ -1262,7 +1337,7 @@ export class VaultManager {
       this.db.conversations.filter((r) => !r.enc || r.title.length > 0).count(),
       this.db.messages.filter((r) => !r.enc || r.content.length > 0).count(),
     ]);
-    return counts.reduce((s, c) => s + c, 0);
+    return settingsLeaks + counts.reduce((s, c) => s + c, 0);
   }
 }
 

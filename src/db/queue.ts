@@ -198,7 +198,9 @@ export class DurableIndexingQueue {
         return true;
       }
 
+      const startVaultEpoch = this.repo.vault.getLockEpoch();
       const { model, vectors } = await this.embedHandler(job.documentId, decodedChunks);
+      this.repo.vault.assertUnlockedEpoch(startVaultEpoch);
 
       // Verify document & job were not cancelled/deleted while embedding ran
       const stillExists = await this.db.documents.get(job.documentId);
@@ -223,16 +225,24 @@ export class DurableIndexingQueue {
       }));
 
       await this.repo.saveChunkEmbeddings(job.documentId, model, pairs);
+      this.repo.vault.assertUnlockedEpoch(startVaultEpoch);
       await assignDocumentToAutoCollection(
         this.db,
         job.documentId,
         this.repo.vault,
-      ).catch(() => undefined);
+      ).catch((err) => {
+        if (err instanceof VaultLockedError) throw err;
+        return undefined;
+      });
+      this.repo.vault.assertUnlockedEpoch(startVaultEpoch);
       await updateKnowledgeGraphForDocument(
         this.db,
         job.documentId,
         this.repo.vault,
-      ).catch(() => undefined);
+      ).catch((err) => {
+        if (err instanceof VaultLockedError) throw err;
+        return undefined;
+      });
       await this.db.indexingJobs.update(job.id, {
         status: 'completed',
         lockedAt: undefined,

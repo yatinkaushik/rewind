@@ -380,6 +380,7 @@ export default defineBackground(() => {
           }
 
           case 'EXPORT_ENCRYPTED_BACKUP': {
+            const startEpoch = repo.vault.getLockEpoch();
             const envelope = await exportEncryptedBackup(
               db,
               req.passphrase,
@@ -389,6 +390,7 @@ export default defineBackground(() => {
               },
               repo.vault,
             );
+            repo.vault.assertUnlockedEpoch(startEpoch);
             sendResponse({ ok: true, data: envelope } satisfies RuntimeResponse);
             return;
           }
@@ -401,6 +403,8 @@ export default defineBackground(() => {
           }
 
           case 'RESTORE_ENCRYPTED_BACKUP': {
+            const startEpoch = repo.vault.getLockEpoch();
+            repo.vault.assertReadable();
             const { preview, result } = await restoreEncryptedBackup(
               db,
               req.rawJson,
@@ -411,6 +415,7 @@ export default defineBackground(() => {
                 vault: repo.vault,
               },
             );
+            repo.vault.assertUnlockedEpoch(startEpoch);
             if (!preview.valid || !result) {
               sendResponse({
                 ok: false,
@@ -708,6 +713,7 @@ export default defineBackground(() => {
           }
 
           case 'INDEX_PDF_DOCUMENT': {
+            const startEpoch = repo.vault.getLockEpoch();
             repo.vault.assertReadable();
             const p = req.payload;
             if (p.sourceType === 'pdf_url') {
@@ -728,6 +734,7 @@ export default defineBackground(() => {
                 return;
               }
             }
+            repo.vault.assertUnlockedEpoch(startEpoch);
             const upsertResult = await repo.upsertPdfDocument({
               normalizedUrl: p.normalizedUrl,
               domain: p.domain,
@@ -749,6 +756,8 @@ export default defineBackground(() => {
           }
 
           case 'SEARCH_MEMORIES': {
+            const startEpoch = repo.vault.getLockEpoch();
+            repo.vault.assertReadable();
             const settings = await repo.getSettings();
             const response = await executeHybridSearch(db, req.query, {
               explicitFilters: req.filters,
@@ -769,17 +778,20 @@ export default defineBackground(() => {
                 }
               },
             });
+            repo.vault.assertUnlockedEpoch(startEpoch);
             sendResponse({ ok: true, data: response } satisfies RuntimeResponse);
             return;
           }
 
           case 'GET_TIMELINE': {
+            const startEpoch = repo.vault.getLockEpoch();
             const timeline = await repo.getTimeline({
               limit: req.limit,
               offset: req.offset,
               domain: req.domain,
               category: req.category,
             });
+            repo.vault.assertUnlockedEpoch(startEpoch);
             sendResponse({ ok: true, data: timeline } satisfies RuntimeResponse);
             return;
           }
@@ -795,6 +807,7 @@ export default defineBackground(() => {
             await repo.clearAllData(req.resetSettings);
             if (req.resetSettings) {
               await setSessionGeminiKey(undefined);
+              broadcastVaultStatus();
             }
             invalidateSearchCaches();
             sendResponse({ ok: true, data: true } satisfies RuntimeResponse);
@@ -802,10 +815,12 @@ export default defineBackground(() => {
           }
 
           case 'EXPORT_DATA': {
+            const startEpoch = repo.vault.getLockEpoch();
             const exported = await repo.exportDataSafe({
               includeEmbeddings: req.includeEmbeddings,
               includeConversations: req.includeConversations,
             });
+            repo.vault.assertUnlockedEpoch(startEpoch);
             sendResponse({ ok: true, data: exported } satisfies RuntimeResponse);
             return;
           }
@@ -885,128 +900,144 @@ export default defineBackground(() => {
           }
 
           case 'ASK_AI': {
-            const settings = await repo.getSettings();
-            const conversationId = req.conversationId ?? `conv_${crypto.randomUUID()}`;
-            const allPrior = req.conversationId
-              ? await repo.getConversationMessages(req.conversationId)
-              : [];
-            const priorMessages = boundConversationHistory(allPrior, 8);
-            const followUp = resolveFollowUpQuery(req.question, priorMessages);
+            const startEpoch = repo.vault.getLockEpoch();
+            repo.vault.assertReadable();
+            const askAbort = new AbortController();
+            const unsubAskLock = repo.vault.onLock(() => askAbort.abort());
+            try {
+              const settings = await repo.getSettings();
+              const conversationId = req.conversationId ?? `conv_${crypto.randomUUID()}`;
+              const allPrior = req.conversationId
+                ? await repo.getConversationMessages(req.conversationId)
+                : [];
+              repo.vault.assertUnlockedEpoch(startEpoch);
+              const priorMessages = boundConversationHistory(allPrior, 8);
+              const followUp = resolveFollowUpQuery(req.question, priorMessages);
 
-            const searchRes = await executeHybridSearch(db, followUp.retrievalQuery, {
-              explicitFilters: req.collectionId ? { collectionId: req.collectionId } : undefined,
-              limit: 8,
-              vectorCache,
-              keywordCache,
-              modelId: settings.embeddingModel,
-              vault: repo.vault,
-              embedQuery: async (query) => {
-                const embeddingCount = await db.embeddings.count();
-                if (embeddingCount === 0 && modelStatus.state !== 'ready') return null;
-                try {
-                  const res = await embedTextsViaOffscreen([query], settings.embeddingModel, 'query');
-                  return res.vectors[0] ?? null;
-                } catch {
-                  return null;
+              const searchRes = await executeHybridSearch(db, followUp.retrievalQuery, {
+                explicitFilters: req.collectionId ? { collectionId: req.collectionId } : undefined,
+                limit: 8,
+                vectorCache,
+                keywordCache,
+                modelId: settings.embeddingModel,
+                vault: repo.vault,
+                embedQuery: async (query) => {
+                  const embeddingCount = await db.embeddings.count();
+                  if (embeddingCount === 0 && modelStatus.state !== 'ready') return null;
+                  try {
+                    const res = await embedTextsViaOffscreen([query], settings.embeddingModel, 'query');
+                    return res.vectors[0] ?? null;
+                  } catch {
+                    return null;
+                  }
+                },
+              });
+              repo.vault.assertUnlockedEpoch(startEpoch);
+
+              // Merge directly resolved follow-up cited docs (if not deleted) before hybrid candidates
+              let candidateResults = searchRes.results;
+              if (followUp.preferredDocumentIds.length > 0) {
+                const rawDirectDocs = (await db.documents.bulkGet(followUp.preferredDocumentIds)).filter(
+                  (d): d is DocumentRecord => Boolean(d),
+                );
+                const directDocs = await repo.vault.decodeDocuments(rawDirectDocs);
+                const existingIds = new Set(candidateResults.map((r) => r.document.id));
+                const pinned = directDocs
+                  .filter((doc) => !existingIds.has(doc.id))
+                  .map((doc) => ({
+                    document: doc,
+                    score: 1,
+                    keywordScore: 0.5,
+                    semanticScore: 0.5,
+                    snippet: (doc.description || doc.text || doc.title).slice(0, 220),
+                    matchedTerms: [],
+                    matchSource: 'keyword' as const,
+                  }));
+                if (pinned.length > 0) {
+                  candidateResults = [...pinned, ...candidateResults];
                 }
-              },
-            });
-
-            // Merge directly resolved follow-up cited docs (if not deleted) before hybrid candidates
-            let candidateResults = searchRes.results;
-            if (followUp.preferredDocumentIds.length > 0) {
-              const rawDirectDocs = (await db.documents.bulkGet(followUp.preferredDocumentIds)).filter(
-                (d): d is DocumentRecord => Boolean(d),
-              );
-              const directDocs = await repo.vault.decodeDocuments(rawDirectDocs);
-              const existingIds = new Set(candidateResults.map((r) => r.document.id));
-              const pinned = directDocs
-                .filter((doc) => !existingIds.has(doc.id))
-                .map((doc) => ({
-                  document: doc,
-                  score: 1,
-                  keywordScore: 0.5,
-                  semanticScore: 0.5,
-                  snippet: (doc.description || doc.text || doc.title).slice(0, 220),
-                  matchedTerms: [],
-                  matchSource: 'keyword' as const,
-                }));
-              if (pinned.length > 0) {
-                candidateResults = [...pinned, ...candidateResults];
               }
-            }
 
-            const effectiveMode = req.modeOverride ?? settings.aiMode;
-            const effectiveApiKey = await resolveEffectiveGeminiKey(settings);
-            const useGemini =
-              effectiveMode === 'cloud_gemini' &&
-              settings.cloudOptInConfirmed &&
-              Boolean(effectiveApiKey);
-            const tryLocalGen = !useGemini && effectiveMode === 'local_generative';
+              const effectiveMode = req.modeOverride ?? settings.aiMode;
+              const effectiveApiKey = await resolveEffectiveGeminiKey(settings);
+              repo.vault.assertUnlockedEpoch(startEpoch);
+              const useGemini =
+                effectiveMode === 'cloud_gemini' &&
+                settings.cloudOptInConfirmed &&
+                Boolean(effectiveApiKey);
+              const tryLocalGen = !useGemini && effectiveMode === 'local_generative';
 
-            let actualResponseMode: ChatMessageRecord['mode'] = 'local_extractive';
-            let generated: { answer: string; citations: ChatMessageRecord['citations']; insufficientEvidence: boolean };
+              let actualResponseMode: ChatMessageRecord['mode'] = 'local_extractive';
+              let generated: { answer: string; citations: ChatMessageRecord['citations']; insufficientEvidence: boolean };
 
-            if (useGemini) {
-              actualResponseMode = 'cloud_gemini';
-              generated = await generateGeminiGroundedAnswer({
-                apiKey: effectiveApiKey!,
-                model: settings.geminiModel,
-                question: req.question,
-                retrievedResults: candidateResults,
-                priorMessages,
-              });
-            } else if (tryLocalGen) {
-              const localOut = await generateLocalLlmGroundedAnswer({
-                question: req.question,
-                retrievedResults: candidateResults,
-                priorMessages,
-                preferredDocumentIds: followUp.preferredDocumentIds,
-                resolvedReferenceLabel: followUp.resolvedReferenceLabel,
-              });
-              actualResponseMode = localOut.usedGenerative ? 'local_generative' : 'local_extractive';
-              generated = localOut;
-            } else {
-              generated = synthesizeExtractiveAnswer({
-                question: req.question,
-                retrievedResults: candidateResults,
-                priorMessages,
-                preferredDocumentIds: followUp.preferredDocumentIds,
-                resolvedReferenceLabel: followUp.resolvedReferenceLabel,
-              });
-            }
+              if (useGemini) {
+                actualResponseMode = 'cloud_gemini';
+                generated = await generateGeminiGroundedAnswer({
+                  apiKey: effectiveApiKey!,
+                  model: settings.geminiModel,
+                  question: req.question,
+                  retrievedResults: candidateResults,
+                  priorMessages,
+                  signal: askAbort.signal,
+                });
+              } else if (tryLocalGen) {
+                const localOut = await generateLocalLlmGroundedAnswer({
+                  question: req.question,
+                  retrievedResults: candidateResults,
+                  priorMessages,
+                  preferredDocumentIds: followUp.preferredDocumentIds,
+                  resolvedReferenceLabel: followUp.resolvedReferenceLabel,
+                  signal: askAbort.signal,
+                });
+                actualResponseMode = localOut.usedGenerative ? 'local_generative' : 'local_extractive';
+                generated = localOut;
+              } else {
+                generated = synthesizeExtractiveAnswer({
+                  question: req.question,
+                  retrievedResults: candidateResults,
+                  priorMessages,
+                  preferredDocumentIds: followUp.preferredDocumentIds,
+                  resolvedReferenceLabel: followUp.resolvedReferenceLabel,
+                });
+              }
 
-            const now = Date.now();
-            const userMsg: ChatMessageRecord = {
-              id: `msg_${crypto.randomUUID()}`,
-              conversationId,
-              role: 'user',
-              content: req.question,
-              mode: actualResponseMode,
-              citations: [],
-              createdAt: now,
-            };
-            const assistantMsg: ChatMessageRecord = {
-              id: `msg_${crypto.randomUUID()}`,
-              conversationId,
-              role: 'assistant',
-              content: generated.answer,
-              mode: actualResponseMode,
-              citations: generated.citations,
-              insufficientEvidence: generated.insufficientEvidence,
-              createdAt: now + 1,
-            };
+              repo.vault.assertUnlockedEpoch(startEpoch);
 
-            await repo.saveConversationTurn(conversationId, req.question, userMsg, assistantMsg);
-
-            sendResponse({
-              ok: true,
-              data: {
+              const now = Date.now();
+              const userMsg: ChatMessageRecord = {
+                id: `msg_${crypto.randomUUID()}`,
                 conversationId,
-                userMessage: userMsg,
-                assistantMessage: assistantMsg,
-              },
-            } satisfies RuntimeResponse);
+                role: 'user',
+                content: req.question,
+                mode: actualResponseMode,
+                citations: [],
+                createdAt: now,
+              };
+              const assistantMsg: ChatMessageRecord = {
+                id: `msg_${crypto.randomUUID()}`,
+                conversationId,
+                role: 'assistant',
+                content: generated.answer,
+                mode: actualResponseMode,
+                citations: generated.citations,
+                insufficientEvidence: generated.insufficientEvidence,
+                createdAt: now + 1,
+              };
+
+              await repo.saveConversationTurn(conversationId, req.question, userMsg, assistantMsg);
+              repo.vault.assertUnlockedEpoch(startEpoch);
+
+              sendResponse({
+                ok: true,
+                data: {
+                  conversationId,
+                  userMessage: userMsg,
+                  assistantMessage: assistantMsg,
+                },
+              } satisfies RuntimeResponse);
+            } finally {
+              unsubAskLock();
+            }
             return;
           }
 
@@ -1084,30 +1115,38 @@ export default defineBackground(() => {
           }
 
           case 'SYNC_AUTO_COLLECTIONS': {
+            const startEpoch = repo.vault.getLockEpoch();
             const assigned = await syncAutoCollections(db, 80, repo.vault);
             const list = await repo.listCollections();
+            repo.vault.assertUnlockedEpoch(startEpoch);
             sendResponse({ ok: true, data: { assigned, collections: list } } satisfies RuntimeResponse);
             return;
           }
 
           case 'GET_SESSIONS': {
+            const startEpoch = repo.vault.getLockEpoch();
             const sessions = await reconstructBrowsingSessions(db, {
               query: req.query,
               limit: req.limit,
               vault: repo.vault,
             });
+            repo.vault.assertUnlockedEpoch(startEpoch);
             sendResponse({ ok: true, data: sessions } satisfies RuntimeResponse);
             return;
           }
 
           case 'GET_RELATED_MEMORIES': {
+            const startEpoch = repo.vault.getLockEpoch();
             const related = await getRelatedMemories(db, req.documentId, req.limit, repo.vault);
+            repo.vault.assertUnlockedEpoch(startEpoch);
             sendResponse({ ok: true, data: related } satisfies RuntimeResponse);
             return;
           }
 
           case 'GET_DOCUMENT_VERSIONS': {
+            const startEpoch = repo.vault.getLockEpoch();
             const history = await repo.getDocumentVersions(req.documentId);
+            repo.vault.assertUnlockedEpoch(startEpoch);
             sendResponse({ ok: true, data: history } satisfies RuntimeResponse);
             return;
           }

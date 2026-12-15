@@ -115,12 +115,13 @@ export class RewindRepository {
 
   async updateSettings(patch: Partial<Omit<RewindSettings, 'id'>>): Promise<RewindSettings> {
     await this.vault.ensureSynced();
-    const sensitiveTouch =
-      'perSiteDisabledDomains' in patch ||
-      'geminiApiKey' in patch ||
-      'recordingEnabled' in patch ||
-      'cloudAiEnabled' in patch;
-    if (sensitiveTouch) {
+    const patchKeys = Object.keys(patch).filter(
+      (k) => (patch as Record<string, unknown>)[k] !== undefined,
+    );
+    // While vault is locked or migrating, only theme switching is permitted so locked callers
+    // cannot alter auto-lock, retention limits, model config, privacy filters, or API keys.
+    const nonThemeTouch = patchKeys.some((k) => k !== 'theme');
+    if (nonThemeTouch) {
       this.vault.assertReadable();
     }
     const current = await this.getSettings();

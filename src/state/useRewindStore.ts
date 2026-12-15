@@ -31,11 +31,20 @@ import type {
 
 export type SidePanelTab = 'search' | 'ask' | 'collections' | 'timeline' | 'settings';
 
+function isVaultLockedState(status: VaultStatusPayload | null): boolean {
+  return (
+    status?.state === 'locked' ||
+    status?.state === 'migrating_encrypt' ||
+    status?.state === 'migrating_decrypt'
+  );
+}
+
 interface RewindState {
   initialized: boolean;
   activeTab: SidePanelTab;
   settings: RewindSettings | null;
   vaultStatus: VaultStatusPayload | null;
+  vaultEpoch: number;
   modelStatus: ModelStatus | null;
   storageStats: StorageStats | null;
   blockedDomains: BlockedDomainRecord[];
@@ -148,6 +157,7 @@ export const useRewindStore = create<RewindState>((set, get) => ({
   activeTab: 'search',
   settings: null,
   vaultStatus: null,
+  vaultEpoch: 0,
   modelStatus: null,
   storageStats: null,
   blockedDomains: [],
@@ -203,26 +213,30 @@ export const useRewindStore = create<RewindState>((set, get) => ({
           } else if (type === 'VAULT_STATUS_BROADCAST') {
             const status = (msg as { status?: VaultStatusPayload }).status;
             if (status) {
-              const isLocked =
-                status.state === 'locked' ||
-                status.state === 'migrating_encrypt' ||
-                status.state === 'migrating_decrypt';
+              const isLocked = isVaultLockedState(status);
               set((prev) => ({
                 vaultStatus: status,
+                vaultEpoch: prev.vaultEpoch + 1,
                 ...(isLocked
                   ? {
                       blockedDomains: [],
                       searchResults: [],
+                      isSearching: false,
                       conversations: [],
                       activeConversationId: null,
                       messages: [],
+                      isAsking: false,
+                      askError: null,
                       timelineDocs: [],
                       visitsByDoc: {},
                       timelineTotal: 0,
+                      isLoadingTimeline: false,
                       collections: [],
                       activeCollectionId: null,
                       collectionDocs: [],
+                      isLoadingCollections: false,
                       sessions: [],
+                      isLoadingSessions: false,
                       settings: prev.settings
                         ? { ...prev.settings, perSiteDisabledDomains: [], hasGeminiApiKey: false }
                         : null,
@@ -237,6 +251,7 @@ export const useRewindStore = create<RewindState>((set, get) => ({
     }
 
     try {
+      const startVaultEpoch = get().vaultEpoch;
       const [vaultStatus, settings, modelStatus, storageStats] = await Promise.all([
         sendRuntimeMessage<VaultStatusPayload>({ type: 'GET_VAULT_STATUS' }),
         sendRuntimeMessage<RewindSettings>({ type: 'GET_SETTINGS' }),
@@ -254,6 +269,11 @@ export const useRewindStore = create<RewindState>((set, get) => ({
             sendRuntimeMessage<CollectionRecord[]>({ type: 'LIST_COLLECTIONS' }),
           ])
         : [[], [], []];
+
+      if (get().vaultEpoch !== startVaultEpoch && isVaultLockedState(get().vaultStatus)) {
+        set({ initialized: true });
+        return;
+      }
 
       set({
         initialized: true,
@@ -383,6 +403,7 @@ export const useRewindStore = create<RewindState>((set, get) => ({
       return;
     }
 
+    const startVaultEpoch = get().vaultEpoch;
     const requestSeq = get().searchSeq + 1;
     set({ searchSeq: requestSeq, isSearching: true, searchError: null });
     try {
@@ -392,8 +413,14 @@ export const useRewindStore = create<RewindState>((set, get) => ({
         filters,
         limit: 25,
       });
-      // Ignore stale responses if user triggered a newer search while awaiting
-      if (get().searchSeq !== requestSeq) return;
+      // Ignore stale responses if user triggered a newer search or vault locked while awaiting
+      if (
+        get().searchSeq !== requestSeq ||
+        get().vaultEpoch !== startVaultEpoch ||
+        isVaultLockedState(get().vaultStatus)
+      ) {
+        return;
+      }
       set({
         searchResults: res.results,
         interpretedFilters: res.interpretedFilters,
@@ -402,7 +429,13 @@ export const useRewindStore = create<RewindState>((set, get) => ({
         isSearching: false,
       });
     } catch (err) {
-      if (get().searchSeq !== requestSeq) return;
+      if (
+        get().searchSeq !== requestSeq ||
+        get().vaultEpoch !== startVaultEpoch ||
+        isVaultLockedState(get().vaultStatus)
+      ) {
+        return;
+      }
       set({
         isSearching: false,
         searchError: err instanceof Error ? err.message : 'Search failed.',
@@ -411,6 +444,7 @@ export const useRewindStore = create<RewindState>((set, get) => ({
   },
 
   loadTimeline: async (domain, category) => {
+    const startVaultEpoch = get().vaultEpoch;
     set({ isLoadingTimeline: true });
     try {
       const res = await sendRuntimeMessage<TimelineResponsePayload>({
@@ -420,6 +454,9 @@ export const useRewindStore = create<RewindState>((set, get) => ({
         domain,
         category,
       });
+      if (get().vaultEpoch !== startVaultEpoch || isVaultLockedState(get().vaultStatus)) {
+        return;
+      }
       set({
         timelineDocs: res.documents,
         visitsByDoc: res.visitsByDoc,
@@ -427,6 +464,7 @@ export const useRewindStore = create<RewindState>((set, get) => ({
         isLoadingTimeline: false,
       });
     } catch {
+      if (get().vaultEpoch !== startVaultEpoch) return;
       set({ isLoadingTimeline: false });
     }
   },
@@ -463,6 +501,7 @@ export const useRewindStore = create<RewindState>((set, get) => ({
   setAskCollectionId: (collectionId) => set({ askCollectionId: collectionId }),
 
   askAi: async (question, modeOverride, collectionIdOverride) => {
+    const startVaultEpoch = get().vaultEpoch;
     const scopedCollectionId = collectionIdOverride ?? get().askCollectionId ?? undefined;
     set({ isAsking: true, askError: null });
     try {
@@ -473,9 +512,15 @@ export const useRewindStore = create<RewindState>((set, get) => ({
         collectionId: scopedCollectionId,
         modeOverride,
       });
+      if (get().vaultEpoch !== startVaultEpoch || isVaultLockedState(get().vaultStatus)) {
+        return;
+      }
       const conversations = await sendRuntimeMessage<ConversationRecord[]>({
         type: 'LIST_CONVERSATIONS',
       });
+      if (get().vaultEpoch !== startVaultEpoch || isVaultLockedState(get().vaultStatus)) {
+        return;
+      }
       set((s) => ({
         isAsking: false,
         activeConversationId: res.conversationId,
@@ -483,6 +528,9 @@ export const useRewindStore = create<RewindState>((set, get) => ({
         messages: [...s.messages, res.userMessage, res.assistantMessage],
       }));
     } catch (err) {
+      if (get().vaultEpoch !== startVaultEpoch || isVaultLockedState(get().vaultStatus)) {
+        return;
+      }
       set({
         isAsking: false,
         askError: err instanceof Error ? err.message : 'Failed to answer question.',
@@ -495,10 +543,14 @@ export const useRewindStore = create<RewindState>((set, get) => ({
       set({ activeConversationId: null, messages: [], askError: null });
       return;
     }
+    const startVaultEpoch = get().vaultEpoch;
     const msgs = await sendRuntimeMessage<ChatMessageRecord[]>({
       type: 'GET_CONVERSATION_MESSAGES',
       conversationId,
     });
+    if (get().vaultEpoch !== startVaultEpoch || isVaultLockedState(get().vaultStatus)) {
+      return;
+    }
     set({ activeConversationId: conversationId, messages: msgs, askError: null });
   },
 
@@ -523,11 +575,16 @@ export const useRewindStore = create<RewindState>((set, get) => ({
   },
 
   loadCollections: async () => {
+    const startVaultEpoch = get().vaultEpoch;
     set({ isLoadingCollections: true });
     try {
       const collections = await sendRuntimeMessage<CollectionRecord[]>({ type: 'LIST_COLLECTIONS' });
+      if (get().vaultEpoch !== startVaultEpoch || isVaultLockedState(get().vaultStatus)) {
+        return;
+      }
       set({ collections, isLoadingCollections: false });
     } catch {
+      if (get().vaultEpoch !== startVaultEpoch) return;
       set({ isLoadingCollections: false });
     }
   },
@@ -537,14 +594,19 @@ export const useRewindStore = create<RewindState>((set, get) => ({
       set({ activeCollectionId: null, collectionDocs: [] });
       return;
     }
+    const startVaultEpoch = get().vaultEpoch;
     set({ activeCollectionId: collectionId, isLoadingCollections: true });
     try {
       const docs = await sendRuntimeMessage<DocumentRecord[]>({
         type: 'GET_COLLECTION_DOCUMENTS',
         collectionId,
       });
+      if (get().vaultEpoch !== startVaultEpoch || isVaultLockedState(get().vaultStatus)) {
+        return;
+      }
       set({ collectionDocs: docs, isLoadingCollections: false });
     } catch {
+      if (get().vaultEpoch !== startVaultEpoch) return;
       set({ isLoadingCollections: false });
     }
   },
@@ -597,14 +659,19 @@ export const useRewindStore = create<RewindState>((set, get) => ({
   },
 
   syncAutoCollections: async () => {
+    const startVaultEpoch = get().vaultEpoch;
     const res = await sendRuntimeMessage<{ assigned: number; collections: CollectionRecord[] }>({
       type: 'SYNC_AUTO_COLLECTIONS',
     });
+    if (get().vaultEpoch !== startVaultEpoch || isVaultLockedState(get().vaultStatus)) {
+      return 0;
+    }
     set({ collections: res.collections });
     return res.assigned;
   },
 
   loadSessions: async (query) => {
+    const startVaultEpoch = get().vaultEpoch;
     set({ isLoadingSessions: true });
     try {
       const sessions = await sendRuntimeMessage<BrowsingSession[]>({
@@ -612,8 +679,12 @@ export const useRewindStore = create<RewindState>((set, get) => ({
         query,
         limit: 40,
       });
+      if (get().vaultEpoch !== startVaultEpoch || isVaultLockedState(get().vaultStatus)) {
+        return;
+      }
       set({ sessions, isLoadingSessions: false });
     } catch {
+      if (get().vaultEpoch !== startVaultEpoch) return;
       set({ isLoadingSessions: false });
     }
   },

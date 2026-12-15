@@ -22,7 +22,7 @@ export const ENCRYPTED_BACKUP_FORMAT = 'rewind-encrypted-backup';
 export const ENCRYPTED_BACKUP_VERSION = 1;
 export const MAX_ENCRYPTED_BACKUP_FILE_BYTES = Math.ceil(MAX_BACKUP_BYTES * 1.4);
 const MIN_ACCEPTED_ITERATIONS = 10_000;
-const MAX_ACCEPTED_ITERATIONS = 2_000_000;
+const MAX_ACCEPTED_ITERATIONS = 1_000_000;
 
 export interface EncryptedBackupEnvelope {
   format: typeof ENCRYPTED_BACKUP_FORMAT;

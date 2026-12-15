@@ -1,10 +1,19 @@
 # Rewind Session Handoff
 
-**Current Version:** `v0.6.0` (Security Hardening, INT8 100k Scalability & Intelligence Release)
+**Current Working Version:** `v0.7.0-dev` (Baseline checkpoint: `v0.6.0` @ `59217a9`)
 **Branch:** `main`
 **Dexie Schema:** `v6`
 
-## Summary of Verified Session 5 Deliverables
+## Session 6 Task Tracker
+- `[verified]` **P0.1 — Adversarial Vault Security Review:** Completed source audit (`docs/VAULT_SECURITY_REVIEW.md`), resolved 7 findings (`VSR-001`..`VSR-007`: `lockEpoch`, UI `vaultEpoch` stale-IPC guard, lifecycle mutex, migration/decrypt key hygiene + `O(N)` `primaryKeys()` disablement, locked `updateSettings` hardening, `.rwbackup` deep-nesting/array-scan & `.rwvault` 1M KDF cap), and added `tests/security/vault-adversarial.test.ts` (8 suites; `tests/security` 19/19 passed).
+- `[in_progress]` **P0.2 — Large Encrypted Library Migration Benchmarks:** Realistic multi-chunk benchmark (`1k / 5k / 10k / 25k` + crash recovery).
+- `[pending]` **P0.3 — Reliability & Stress Testing.**
+- `[pending]` **P1.1 & P1.2 — Local Generative AI & Scanned PDF OCR Evaluation.**
+- `[pending]` **P1.3 & P1.4 — Held-Out Search Quality Review & Multi-Chunk Resource Profiling.**
+- `[pending]` **P2.1 & P2.2 — Final UI/A11y Review & Cross-Browser Matrix.**
+- `[pending]` **P2.3 & Release Gates — Documentation, Packaging (`v0.7.0`), Clean Checkpoint.**
+
+## Summary of Verified Session 5 Deliverables (`v0.6.0`)
 1. **P0 — Encrypted Memory Vault & `.rwvault` Encrypted Backup (`src/crypto/vault-crypto.ts`, `src/db/vault-manager.ts`, `src/db/encrypted-backup.ts`):**
    - Optional AES-GCM-256 + PBKDF2-SHA256 (`600,000` iter) + HKDF-SHA256 subkeys (`encKey`, `idxKey`), per-record AAD, optional 256-bit Recovery Key, volatile service-worker key lifecycle, fail-closed pause while locked, O(N) `primaryKeys`-batched crash-safe migration/disablement, and `.rwvault` encrypted backup/restore.
    - Verified across 25-case Vitest security suite (`tests/security/vault.test.ts`), real Chromium UI E2E (`tests/e2e/extension.spec.ts`), Edge, and Brave (`benchmarks/cross-browser-verify.mjs`).
