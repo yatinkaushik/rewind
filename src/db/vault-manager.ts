@@ -96,6 +96,7 @@ export class VaultManager {
   private lastLockedReason: string | undefined;
   private migrationProgress: VaultStatusPayload['migrationProgress'] | undefined;
   private syncedOnce = false;
+  private migrationInFlight = false;
   private readonly lockListeners = new Set<(reason?: string) => void>();
 
   constructor(private readonly db: RewindDatabase) {}
@@ -141,7 +142,7 @@ export class VaultManager {
 
   requireUnlockedKeys(): DerivedVaultKeys | null {
     if (this.cachedState === 'unconfigured') return null;
-    if (!this.keys || this.cachedState !== 'unlocked') {
+    if (!this.keys || (this.cachedState !== 'unlocked' && !this.migrationInFlight)) {
       throw new VaultLockedError();
     }
     this.touchActivity();
@@ -157,6 +158,9 @@ export class VaultManager {
   }
 
   async syncStateFromDb(): Promise<VaultStatusPayload> {
+    if (this.migrationInFlight) {
+      return this.getStatus();
+    }
     const [stateRow, headerRow, journalRow, settingsRow] = await Promise.all([
       this.db.schemaMeta.get(VAULT_META_STATE),
       this.db.schemaMeta.get(VAULT_META_HEADER),
@@ -951,8 +955,8 @@ export class VaultManager {
     const prevState = this.cachedState;
     const prevKeys = this.keys;
     this.keys = keys;
-    // Temporarily operate as unlocked during batch conversion helper calls
-    this.cachedState = 'unlocked';
+    this.cachedState = 'migrating_encrypt';
+    this.migrationInFlight = true;
 
     const BATCH = maxBatchesForTest ? 2 : 400;
     let batchesExecuted = 0;
@@ -1095,6 +1099,8 @@ export class VaultManager {
       this.cachedState = prevState === 'unconfigured' ? 'migrating_encrypt' : prevState;
       if (!prevKeys) this.keys = keys;
       throw err;
+    } finally {
+      this.migrationInFlight = false;
     }
   }
 
@@ -1119,7 +1125,10 @@ export class VaultManager {
 
   private async runDecryptMigrationLoop(keys: DerivedVaultKeys): Promise<VaultStatusPayload> {
     this.keys = keys;
-    this.cachedState = 'unlocked';
+    this.cachedState = 'migrating_decrypt';
+    this.migrationInFlight = true;
+
+    try {
 
     const BATCH = 25;
 
@@ -1233,6 +1242,9 @@ export class VaultManager {
     this.hasRecoveryKey = false;
     this.migrationProgress = undefined;
     return this.getStatus();
+    } finally {
+      this.migrationInFlight = false;
+    }
   }
 
   async inspectUnencryptedRecordsCount(): Promise<number> {

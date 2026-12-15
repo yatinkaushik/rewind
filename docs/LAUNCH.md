@@ -12,8 +12,8 @@
 
 ## Launch Artifacts
 - Unpacked build: `.output/chrome-mv3/` (`30.10 MB`)
-- Zip package: `.output/rewind-extension-0.6.0-chrome.zip` (`7.59 MB`, `7,590,519` bytes)
-- SHA-256: `3660CD0E70E12CE4871C0E94A292F7400856BFA05F95C048F2FEE641DCC3B2EE`
+- Zip package: `.output/rewind-extension-0.6.0-chrome.zip` (`7.59 MB`, `7,590,590` bytes)
+- SHA-256: `CDAD43BB10BB5ABBFE557DFBAF7804B8F72A2D0893A9136D740F91408D296E9E`
 
 ## Install Steps for Beta Testers
 1. Unzip `rewind-extension-0.6.0-chrome.zip` or use `.output/chrome-mv3`.

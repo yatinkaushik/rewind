@@ -19,4 +19,4 @@
    - `pnpm test`: 16/16 files, 58/58 tests passed.
    - `pnpm test:e2e`: 3/3 Playwright E2E specs passed (including real local MiniLM offline verify & Vault E2E).
    - `pnpm audit --prod`: No known vulnerabilities found.
-   - Release package: `.output/rewind-extension-0.6.0-chrome.zip` (`7,590,519` bytes, SHA-256 `3660CD0E70E12CE4871C0E94A292F7400856BFA05F95C048F2FEE641DCC3B2EE`).
+   - Release package: `.output/rewind-extension-0.6.0-chrome.zip` (`7,590,590` bytes, SHA-256 `CDAD43BB10BB5ABBFE557DFBAF7804B8F72A2D0893A9136D740F91408D296E9E`).
