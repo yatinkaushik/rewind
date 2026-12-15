@@ -230,24 +230,33 @@ export function fuseResultsRrf(input: RrfFusionInput): FusedCandidate[] {
   );
 
   // Cross-URL near-duplicate suppression: collapse identical canonicalUrl, contentHash,
-  // or identical (domain + normalized title) variants after ranking while retaining top hit.
+  // identical (domain + normalized title), or long exact cross-domain mirrored titles (>=28 chars).
   const seenCanon = new Set<string>();
   const seenHashes = new Set<string>();
   const seenTitleDomain = new Set<string>();
+  const seenLongExactTitle = new Set<string>();
   const deduped: FusedCandidate[] = [];
 
   for (const item of fused) {
     const d = item.document;
     const canon = d.canonicalUrl?.trim().toLowerCase();
     const hash = d.contentHash && d.text.length > 80 ? d.contentHash : '';
-    const titleKey = d.title.trim().length > 6 ? `${d.domain}|${d.title.trim().toLowerCase()}` : '';
+    const normTitle = d.title.trim().toLowerCase();
+    const titleKey = normTitle.length > 6 ? `${d.domain}|${normTitle}` : '';
+    const exactLongTitle = normTitle.length >= 28 ? normTitle : '';
 
-    if ((canon && seenCanon.has(canon)) || (hash && seenHashes.has(hash)) || (titleKey && seenTitleDomain.has(titleKey))) {
+    if (
+      (canon && seenCanon.has(canon)) ||
+      (hash && seenHashes.has(hash)) ||
+      (titleKey && seenTitleDomain.has(titleKey)) ||
+      (exactLongTitle && seenLongExactTitle.has(exactLongTitle))
+    ) {
       continue;
     }
     if (canon) seenCanon.add(canon);
     if (hash) seenHashes.add(hash);
     if (titleKey) seenTitleDomain.add(titleKey);
+    if (exactLongTitle) seenLongExactTitle.add(exactLongTitle);
     deduped.push(item);
   }
 

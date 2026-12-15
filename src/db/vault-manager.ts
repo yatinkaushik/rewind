@@ -1221,8 +1221,9 @@ export class VaultManager {
       }
       await this.db.transaction('rw', [this.db.documents, this.db.keywordIndex], async () => {
         await this.db.documents.bulkPut(plainDocs);
-        for (const doc of plainDocs) {
-          await this.db.keywordIndex.where('documentId').equals(doc.id).delete();
+        const batchDocIds = plainDocs.map((d) => d.id);
+        if (batchDocIds.length > 0) {
+          await this.db.keywordIndex.where('documentId').anyOf(batchDocIds).delete();
         }
         if (newKwRows.length > 0) await this.db.keywordIndex.bulkPut(newKwRows);
       });

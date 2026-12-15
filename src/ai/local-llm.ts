@@ -177,7 +177,10 @@ export async function generateLocalLlmGroundedAnswer(input: {
       ),
       usedGenerative: true,
     };
-  } catch {
+  } catch (err) {
+    if (input.signal?.aborted) {
+      throw err instanceof Error ? err : new Error('Local generation aborted.');
+    }
     return {
       ...synthesizeExtractiveAnswer(input),
       usedGenerative: false,

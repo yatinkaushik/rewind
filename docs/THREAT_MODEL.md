@@ -1,32 +1,36 @@
-# Rewind Threat Model
+# Rewind Threat Model (`v0.7.0`)
 
 ## Scope & Assets
-- **Sensitive Assets:** User browsing history, extracted webpage text, local search index, optional user-supplied Gemini API key.
+- **Sensitive Assets:** User browsing history, extracted webpage text, PDF text, INT8 vector embeddings, HMAC-blinded keyword index, page version snapshots, knowledge graph edges, smart collections, Ask AI conversation history, optional user-supplied Gemini API key, and encrypted vault master keys.
 - **Trust Boundaries:**
-  1. Untrusted webpages <-> Isolated Content Script
-  2. Content Script <-> Background Service Worker (`chrome.runtime.onMessage`)
-  3. Background Service Worker <-> Offscreen Document
-  4. Extension UI (`sidepanel`, `onboarding`, `options`) <-> Background Service Worker
-  5. Retrieved Webpage Text <-> Extractive QA / Optional Gemini Cloud Prompt
-  6. Extension Storage (`chrome.storage.session` / IndexedDB) <-> Local OS User Profile
+  1. Untrusted webpages `<->` Isolated Content Script
+  2. Content Script `<->` Background Service Worker (`chrome.runtime.onMessage`)
+  3. Background Service Worker `<->` Offscreen Inference Document
+  4. Extension UI (`sidepanel`, `onboarding`, `options`) `<->` Background Service Worker
+  5. Retrieved Webpage Text `<->` Extractive QA / Chrome `LanguageModel` / Optional Gemini Cloud Prompt
+  6. Extension Storage (`chrome.storage.session` / IndexedDB) `<->` Local OS User Profile / Offline Disk
 
-## Mitigated Threats
+## Protection Matrix (Honest Security Claims)
+
+| Threat | Protected When Vault Enabled? | Mechanism & Notes |
+| :--- | :--- | :--- |
+| **Offline disk / profile theft while locked** | **Yes (payloads encrypted)** | Sensitive fields across all 14 user tables encrypted with **AES-GCM-256** (`encKey`) and **PBKDF2-SHA256 (`600,000` iterations)** wrapped master key + optional 256-bit recovery key. |
+| **Unauthorized access while locked** | **Yes (fail-closed)** | Volatile RAM keys wiped on lock/restart/timeout/SW unload; `lockEpoch` + UI `vaultEpoch` abort in-flight searches, Ask AI generation, indexing, and stale UI renders. Background capture skips persistence cleanly. |
+| **Malicious webpages / DOM XSS / CORS scripts** | **Yes (web-extension origin)** | No `<all_urls>` resources; React escapes all strings without `dangerouslySetInnerHTML`; `isSafeHttpUrl()` blocks `javascript:`/`data:` links; strict MV3 CSP (`'self' 'wasm-unsafe-eval'`). |
+| **Spoofed content-script privilege escalation** | **Yes** | `isAuthorizedSenderForRequest()` limits webpage content scripts to `CAPTURE_PAGE` and `GET_RECORDING_STATE`; validates runtime ID, size bounds, and prototype keys. |
+| **Deleted-memory leakage in UI / citations / graph** | **Yes** | `deleteDocumentCascade()` atomically scrubs visits, chunks, INT8 embeddings, keyword rows, indexing jobs, graph edges, versions, collection links, and affected chat message excerpts/citations. |
+| **Other local OS processes / RAM inspection while unlocked** | **No** | While unlocked, decrypted keys, `VectorIndexCache` (`Int8Array`), and active JS strings live in Chromium process memory. Any process with debugger/OS admin privilege can inspect process RAM. |
+| **Compromised browser / malicious privileged extensions** | **No** | A compromised browser runtime or malicious extension with debugger/native messaging access can intercept extension IPC or DOM state. |
+| **Physical forensic flash / WAL recovery** | **No guarantee** | Logical Dexie deletion/reset cannot command browser SQLite/LevelDB WAL compaction or SSD wear-leveling physical erasure (`VAULT_LIMITATIONS.md`). |
+
+## Mitigated Threats Table
 
 | Threat | Mitigation | Verification |
 | :--- | :--- | :--- |
-| **Cross-context privilege escalation** | `isAuthorizedSenderForRequest()` verifies `sender.id === runtimeId` and restricts webpage content scripts (`sender.url` non-extension) strictly to `CAPTURE_PAGE` and `GET_RECORDING_STATE`, while extension pages (`chrome-extension://<id>/...`, including tabs) use privileged endpoints. | `tests/security/security.test.ts`, `tests/e2e/extension.spec.ts` |
-| **Extension resource fingerprinting** | Removed `<all_urls>` `web_accessible_resources`; ONNX assets load strictly same-origin within the offscreen document. | `wxt.config.ts` |
-| **Malicious HTML / XSS / unsafe navigation** | Readability + fallback strip `<script>`, `<iframe>`, `<svg>`, event handlers; React renders plain text without `dangerouslySetInnerHTML`; `isSafeHttpUrl()` blocks `javascript:`, `data:`, and `file:` links in UI click handlers. | `tests/security/security.test.ts` |
-| **Deleted memory persistence in chat citations** | `deleteDocumentCascade()` atomically removes associated visits, chunks, embeddings, keyword postings, indexing jobs, collection links, and both `citations[]` and response body text excerpts in `messages`. | `tests/integration/db-and-search.test.ts`, `tests/integration/collections.test.ts` |
-| **Hidden DOM & user-entered text capture** | Strip `form`, `input`, `textarea`, `select`, `[contenteditable]`, `[role="textbox"]`, `[hidden]`, `[aria-hidden="true"]`, inline AND computed stylesheet `display:none`/`visibility:hidden`, and `.sr-only` before extraction. | `tests/security/security.test.ts` |
-| **Untrusted JSON backups & malicious PDFs** | `parseAndPreviewBackup()` enforces 50 MB / record caps, rejects prototype-polluting keys (`__proto__`/`constructor`/`prototype`), and strips unsafe URLs; `extractPdfFromBytes()` disables XFA/system fonts, strips control chars, and restricts public URL fetches to `credentials: 'omit'`. | `tests/integration/backup.test.ts`, `tests/unit/pdf.test.ts` |
-| **Prompt injection in retrieved pages** | `sanitizeUntrustedContextText()` neutralizes control chars and instruction overrides; system prompt isolates excerpts as untrusted JSON data; extractive & cloud responses cannot invoke privileged actions. | `tests/unit/search.test.ts`, `tests/security/security.test.ts` |
-| **Message spoofing / prototype pollution** | `validateRuntimeRequest()` enforces allowlisted message types, strict length caps, and `Object.hasOwn()` checks for `__proto__`, `constructor`, `prototype`, and `id`. | `tests/unit/search.test.ts`, `tests/security/security.test.ts` |
-| **Credential / token leakage via URLs** | `sanitizeAndNormalizeUrl()` strips `user:pass@`, `#fragments`, and auth/token/session query params. | `tests/unit/privacy.test.ts` |
-| **API key exposure in storage, exports, or errors** | Gemini API keys default to `chrome.storage.session` (cleared on browser close), are stripped from `GET_SETTINGS`, `exportDataSafe()`, and error bodies (`AIza...` redacted), and sent only via `x-goog-api-key` header. | `tests/integration/db-and-search.test.ts`, `tests/security/security.test.ts` |
-| **CSP / remote code execution in MV3** | Strict MV3 CSP (`script-src 'self' 'wasm-unsafe-eval'`), ONNX WASM/MJS (`onnx/`) and PDF.js worker (`pdf/pdf.worker.min.mjs`) bundled locally, `useWasmCache = false`. | `wxt.config.ts`, `src/ai/embeddings.ts`, `src/capture/pdf-extractor.ts` |
-
-## Known Residual Risks
-- **Optional persistent key storage:** If a user explicitly opts in to *"Remember API key across browser restarts"*, the key is stored unencrypted in local IndexedDB (protected only by OS user-profile isolation and OS disk encryption).
-- **Heuristic exclusions:** Unlisted custom internal portals without password fields or standard auth paths may require manual domain blocking in Settings.
-- **Prompt injection:** While sanitization reduces prompt-injection risks, no sanitizer guarantees complete immunity against novel adversarial phrasing in cloud LLM prompts.
+| **Cross-context privilege escalation** | `isAuthorizedSenderForRequest()` + `validateRuntimeRequest()` (`Object.hasOwn` prototype guards, strict bounds). | `tests/security/security.test.ts`, `tests/security/vault.test.ts` |
+| **Lock-race & stale UI response leakage** | Monotonic `VaultManager.lockEpoch`, `VaultManager.withLifecycleLock`, lock-aborted `Ask AI` controller, and Zustand `vaultEpoch` response gating (`VSR-001`..`VSR-005`). | `tests/security/vault-adversarial.test.ts` |
+| **Malicious HTML / XSS / unsafe navigation** | Readability + structured fallback strip active tags/hidden DOM/inputs; safe React rendering; URL scheme whitelist. | `tests/security/security.test.ts` |
+| **Untrusted backups & KDF exhaustion DoS** | `.rwbackup` enforces 50 MB / count caps, full-array & depth-16 prototype validation, stripped `enc`; `.rwvault` validates PBKDF2 `<= 1,000,000` and AES-GCM-256 + AAD authentication before DB writes. | `tests/security/vault-adversarial.test.ts`, `tests/integration/backup.test.ts` |
+| **Prompt injection in retrieved pages** | `sanitizeUntrustedContextText()` strips control chars/override strings; system instructions isolate excerpts as untrusted data; generated answers cannot trigger privileged actions. | `tests/unit/local-llm.test.ts`, `tests/security/security.test.ts` |
+| **API key exposure** | Gemini keys default to volatile `chrome.storage.session`; optional persistent keys are encrypted inside Vault `settings.enc` when enabled and scrubbed from backups/exports/errors/logs. | `tests/security/vault-adversarial.test.ts`, `tests/security/security.test.ts` |
+| **CSP / remote executable code** | Locally bundled ONNX WASM/MJS (`onnx/`) and PDF.js worker (`pdf/pdf.worker.min.mjs`), `useWasmCache = false`. | `wxt.config.ts`, `tests/e2e/real-inference.spec.ts` |

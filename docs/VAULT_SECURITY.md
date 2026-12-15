@@ -1,8 +1,8 @@
-# Rewind Encrypted Memory Vault — Security Architecture
+# Rewind Encrypted Memory Vault — Security Architecture (`v0.7.0`)
 
 ## Overview
 
-Rewind provides an optional client-side **Encrypted Memory Vault** (schema `v6`) using Web Crypto primitives so users can protect persisted browsing memories at rest in IndexedDB while retaining full local-first hybrid search when unlocked. Users who do not enable the Vault preserve the existing plaintext local IndexedDB workflow.
+Rewind provides an optional client-side **Encrypted Memory Vault** (Dexie schema `v6`) using Web Crypto primitives so users can protect persisted browsing memories at rest in IndexedDB while retaining full local-first hybrid search when unlocked. Users who do not enable the Vault preserve the existing plaintext local IndexedDB workflow.
 
 ## Cryptographic Design
 
@@ -20,26 +20,30 @@ Rewind provides an optional client-side **Encrypted Memory Vault** (schema `v6`)
 When Vault mode is enabled and migrated:
 - **Encrypted at rest (`enc` envelope + plaintext columns scrubbed):** `documents` (URL, canonical URL, domain, title, description, full text, language, category, timestamps, contentHash, PDF metadata), `visits`, `chunks`, `embeddings` (model, dimensions, vector format, quantized scale, binary vector bytes), `keywordIndex` (HMAC-blinded `term` + encrypted `{ tf, titleTf, docLength }`), `collections` (name, keywords, centroidVector), `collectionItems`, `graphEdges`, `documentVersions`, `blockedDomains` (HMAC-blinded key `enc_<24hex>` + encrypted domain/reason), `conversations`, `messages` (content, mode, citations), and sensitive `settings` fields (`perSiteDisabledDomains`, `geminiApiKey`).
 
-## Key Lifecycle & Lock Behavior
+## Key Lifecycle, Concurrency & Lock Behavior (`v0.7.0` Hardened)
 
 - Unlocked `CryptoKey` handles (`encKey`, `idxKey`) exist **exclusively in volatile background service worker RAM** (`VaultManager`).
 - Neither keys nor plaintext passwords are ever persisted to `chrome.storage.local`, `chrome.storage.session`, `localStorage`, caches, exports, or logs.
+- **Lifecycle Serialization & Epoch Guards (`VSR-001`–`VSR-004`):**
+  - All vault header/migration lifecycle calls (`enableVaultWithMigration`, `unlock`, `changePassword`, `recoverWithKeyAndResetPassword`, `disableVaultAndDecrypt`) serialize through `withLifecycleLock` to prevent cross-view race conditions.
+  - Monotonic `lockEpoch` checks abort in-flight searches, Ask AI synthesis (`AbortController` bound to `onLock`), queue embeddings, PDF ingestion, and backup restores if the Vault locks mid-operation.
+  - Zustand `vaultEpoch` rejects any late IPC payloads arriving after `VAULT_STATUS_BROADCAST` locks the UI.
 - **Automatic Lock:** Triggers on MV3 service worker termination/suspension, browser restart, inactivity timeout (`vaultAutoLockMinutes`, default `15` min), or explicit manual Lock.
 - **Lock Consequences (Fail-Closed):**
-  - `VectorIndexCache` and in-memory Zustand UI caches are immediately wiped; `chrome.storage.session` Gemini API key is cleared.
+  - `VectorIndexCache`, `KeywordPostingCache`, and in-memory Zustand UI state are immediately wiped; `chrome.storage.session` Gemini API key is cleared.
   - Web capture (`CAPTURE_PAGE`) pauses (`skipped: true, reason: 'vault_locked'`) rather than queuing plaintext.
-  - Background indexing (`DurableIndexingQueue`), search (`SEARCH_MEMORIES`), Ask AI (`ASK_AI`), omnibox (`rw`), timeline, collections, knowledge graph, and exports refuse read/write operations while locked.
+  - Non-theme settings mutations (`vaultAutoLockMinutes`, `retentionDays`, `embeddingModel`, privacy lists, API keys) are rejected while locked (`VSR-005`).
 
 ## Threat Model Distinctions
 
 | Threat | Mitigation Status | Notes |
 |---|---|---|
-| **Offline theft of extension profile / IndexedDB on disk** | **Protected (authenticated)** | Stored text, URLs, titles, chats, and vectors are AES-GCM-256 ciphertext; attacker only sees record counts, schema state, timestamps=0 stubs, and SHA-256 doc IDs (`doc_<hex>`). |
-| **Access while Vault is locked** | **Protected (fail-closed)** | UI renders only lock screen; background worker rejects all read/capture/omnibox/queue requests. |
+| **Offline theft of extension profile / IndexedDB on disk** | **Protected (authenticated)** | Stored text, URLs, titles, chats, API keys, and vectors are AES-GCM-256 ciphertext; attacker only sees record counts, schema state, timestamps=0 stubs, and SHA-256 doc IDs (`doc_<hex>`). |
+| **Access while Vault is locked** | **Protected (fail-closed)** | UI renders only lock screen; background worker rejects all read/capture/omnibox/queue requests and aborts in-flight async operations. |
 | **Other unprivileged browser tabs / malicious webpages** | **Protected** | Content scripts can only send `CAPTURE_PAGE` and `GET_RECORDING_STATE`; all vault, backup, and read RPCs reject non-extension origins. |
 | **Tampered ciphertext, auth tags, or swapped records** | **Protected** | Detected immediately by AES-GCM-256 authentication tag + per-record AAD. |
-| **Tampered `.rwvault` encrypted backups** | **Protected** | Full envelope header authenticated as AES-GCM AAD; bounded KDF/size/record/depth limits applied before parsing. |
+| **Tampered `.rwvault` encrypted backups & KDF DoS** | **Protected** | Full envelope header authenticated as AES-GCM AAD; KDF iterations bounded (`10,000`–`1,000,000`), full-array & depth-16 prototype validation (`VSR-006`). |
 | **Compromised host OS / active RAM inspection while unlocked** | **Not mitigated** | Any process with OS debug permissions can read Chromium process memory while keys are unlocked in RAM; JavaScript cannot guarantee deterministic zeroization of GC'd buffers or `CryptoKey` internals. |
 | **Malicious browser extension with filesystem/debugger privileges or browser compromise** | **Not mitigated** | Browser/OS security boundary is the root of trust while unlocked. |
 
-> **Honest verification statement:** The Vault cryptography, lifecycle controls, migration recovery, and leakage checks are verified by automated security tests (`tests/security/vault.test.ts`), not an external third-party cryptographic audit or formal proof.
+> **Honest verification statement:** The Vault cryptography, concurrency guards, migration recovery, and canary sweeps are verified by automated internal review and security tests (`tests/security/vault.test.ts` and `tests/security/vault-adversarial.test.ts` — see [docs/VAULT_SECURITY_REVIEW.md](VAULT_SECURITY_REVIEW.md)), **not** an external third-party cryptographic audit or formal proof.

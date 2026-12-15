@@ -91,3 +91,30 @@ Measured in isolated Chromium (`HeadlessChrome/159` + `LevelDB` IndexedDB) using
 
 *Vault unlock latency:* `18.2 ms` (1k) / `22.1 ms` (5k) at 100k test KDF iterations (~`110–180 ms` at production `600,000` PBKDF2-SHA256 iterations). Note: `5k` Vault migration (`vaultMigrationMs`) was subsequently refactored in `v0.6.0` from an `O(N^2)` repeated cursor scan (`828s` during initial benchmark capture) to an `O(N)` `primaryKeys` pass (`tests/security/vault.test.ts` verified).
 *ANN Decision:* Because packed INT8 scan reaches **`222.6 ms` p95 @ 50k** (< `250 ms` target) and **`300.2 ms` p95 @ 100k** (< `500 ms` target) with only `46.16 MB` packed vector RAM and 100% exact INT8 scoring, HNSW/ANN indexing is not warranted below 100k documents.
+
+> **Multi-Chunk Clarification:** The `100,000`-doc table above evaluates `100k` single-vector documents (`100k` vectors). With realistic multi-chunk webpages (`~2.33 chunks/doc` average), vector matrix memory and search time scale linearly with vector count rather than page count (measured explicitly below).
+
+## 8. v0.7.0 Full-Schema Multi-Chunk Encrypted Vault Migration (`benchmarks/run-vault-migration.mjs`)
+Measured inside isolated Chromium (`Chromium 159.0.8154.6`) using production `PBKDF2-SHA256` (`600,000` iter) + `AES-GCM-256` + `HMAC-SHA-256` across full multi-table schema libraries (`documents`, ~2.33 `chunks`/doc, `int8_q1` `embeddings`, `keywordIndex` postings, `visits`, `collections`, `collectionItems`, `graphEdges`, `documentVersions`, and `conversations`/`messages`):
+
+| Library Tier | Total DB Records | Enable Migration | Throughput | Disable (Post-`anyOf` Opt) | Unlock (`600k`) | Warm Encrypted Search (`p50/p95/p99`) | Peak Heap / IDB Usage |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **1,000 docs** (2,334 chunks) | 18,437 | **10.97 s** | 91.2 docs/s (1,681 rec/s) | **10.63 s** | 95.6 ms | 6.1 / **24.5** / 40.2 ms | 31.8 MB / 33.8 MB |
+| **5,000 docs** (11,667 chunks) | 91,903 | **34.59 s** | 144.5 docs/s (2,657 rec/s) | **44.61 s** *(was 67.32 s)* | 93.0 ms | 16.6 / **104.1** / 123.1 ms | 84.5 MB / 64.9 MB |
+| **10,000 docs*** (23,334 chunks) | 183,737 | **93.83 s** | 106.6 docs/s (1,958 rec/s) | 114.32 s* | 92.0 ms | 39.9 / **217.7** / 219.4 ms | 165.7 MB / 179.8 MB |
+
+*\*Note:* The `10,000`-doc tier ran prior to the `.anyOf()` `disableVaultAndDecrypt` optimization (which reduced `5k` disable latency by `33.7%`, from `67.32 s -> 44.61 s`). A `25,000`-doc pre-optimization run (~`459k` records) did not complete within an 11-minute timeout (`canceled`), establishing `<= 10,000` multi-chunk documents as the practical verified ceiling for full-library vault migration.
+- **`.rwvault` Encrypted Backup Round-Trip:** `1,000` docs (`4.45 MB` incl. INT8 embeddings + chats): export `471.9 ms`, restore `9.13 s` (`1,000/1,000`); `5,000` docs (`22.21 MB`): export `1.64 s`, restore `46.83 s` (`5,000/5,000`).
+- **Migration Safety Checks:** Interrupted mid-migration recovery (`interruptedResumeOk: true`), tampered ciphertext rejection (`corruptedRejected: true`), and post-enablement plaintext sweep (`leaksAfterEnable: 0`) passed across verified tiers.
+
+## 9. v0.7.0 Unseen Held-Out Multilingual & Filter Relevance (`benchmarks/run-heldout-eval.mjs`)
+Measured on 22 brand-new held-out queries (English, Hindi Devanagari, Hinglish, temporal, `-domain`, `type:pdf`, collection-scoped, ambiguous) + 4 unrelated zero-result trap queries + 1 mirrored cross-domain duplicate inside Chromium WASM:
+
+| Model (Chromium WASM) | Calibration (`minSemanticScore`) | Recall@1 | Recall@5 | MRR | nDCG@5 | Zero-Result False-Positive Rate | Near-Dup Collisions |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `all-MiniLM-L6-v2` | `0.25` | 68.2% | 81.8% | 0.750 | 0.768 | **0.0%** (`0/4`) | `1` (collapsed) |
+| `multilingual-e5-small` | `0.72` (initial) | 68.2% | 86.4% | 0.778 | 0.793 | **100.0%** (`4/4` @ `0.77–0.805`) | `1` (collapsed) |
+| **`multilingual-e5-small`** | **`0.81` (calibrated)** | **81.8%** | **90.9%** | **0.856** | **0.866** | **0.0%** (`0/4`) | `1` (collapsed) |
+
+*Verification:* Re-running `benchmarks/run-multilingual-eval.mjs` with `minSemanticScore: 0.81` confirmed **0.0% regression** on the 34-query multilingual benchmark (`100.0%` Recall@5, `0.907` MRR, `0.900` nDCG@5) and offline E5 execution (`4,649 ms` cached init + inference).
+

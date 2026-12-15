@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.7.0] - 2026-12-15
+### Security Hardening & Adversarial Vault Review (`docs/VAULT_SECURITY_REVIEW.md`)
+- **Lock-Epoch Concurrency & IPC Guards (`VSR-001`, `VSR-002`):** Added monotonic `VaultManager.lockEpoch` checked across async `SEARCH_MEMORIES`, `ASK_AI` (plus `AbortController` bound to `onLock()`), `EXPORT_DATA`, `EXPORT_ENCRYPTED_BACKUP`, `RESTORE_ENCRYPTED_BACKUP`, `INDEX_PDF_DOCUMENT`, `DurableIndexingQueue`, and `restorePortableBackup` batches. Added Zustand `vaultEpoch` tracking in `useRewindStore` so stale runtime responses never repopulate cleared UI state after lock.
+- **Lifecycle Serialization, Key Hygiene & Locked Settings (`VSR-003`–`VSR-005`):** Serialized all vault header/migration transitions via `withLifecycleLock`, ensured aborted/failed migrations clear `this.keys = null` from memory, verified `db.settings` encryption inside `inspectUnencryptedRecordsCount()`, restricted locked `updateSettings` strictly to `theme`, and broadcast vault status on factory reset.
+- **Backup Bounds & Adversarial Tests (`VSR-006`, `VSR-007`):** Expanded `hasUnsafeProtoKeys()` to inspect full arrays and reject nesting depth `> 16`, lowered `.rwvault` accepted KDF upper bound to `1,000,000` PBKDF2 iterations, stripped untrusted `enc` fields on import, and added 8 adversarial regression suites + multi-table canary persistence sweeps in `tests/security/vault-adversarial.test.ts`.
+
+### Reliability, Performance & Search Calibration
+- **Per-Document Serialized Captures (`src/db/repository.ts`):** Added `withDocumentWriteLock` around `upsertCapturedPage` and `deleteDocumentCascade` so concurrent tabs visiting the same URL preserve exact `visitCount` increments without race conditions; refined INT8 & graph storage byte accounting.
+- **Faster Reversible Vault Disablement (`src/db/vault-manager.ts`):** Replaced 400 sequential per-document `keywordIndex` deletes inside `runDecryptMigrationLoop` with batched `.anyOf().delete()`, cutting 5,000-doc multi-chunk Vault disable latency by **33.7%** (`67.32 s -> 44.61 s`).
+- **Held-Out Relevance & Confidence Calibration (`src/ai/constants.ts`, `src/search/rrf.ts`):** Raised `multilingual-e5-small` `minSemanticScore` from `0.72 -> 0.81` after held-out zero-result trap evaluation, eliminating unrelated false positives (`100% -> 0.0%` false-positive rate) while raising unseen held-out `Recall@1` (`68.2% -> 81.8%`), `Recall@5` (`90.9%`), and `nDCG@5` (`0.866`) with `0.0%` regression on the 34-query primary multilingual benchmark (`100.0%` Recall@5, `0.907` MRR); added exact long-title (`>= 28` chars) cross-domain near-duplicate suppression.
+- **Deterministic Stress Suite & UI Polish (`tests/integration/stress-reliability.test.ts`, `src/assets/tailwind.css`):** Added 7 deterministic concurrency/backoff/model-switch/quota/retention stress tests, contract/abort tests for `local-llm.ts` (`3/3`), Devanagari font fallback, accessible `:focus-visible` outlines, and `320–500 px` zero-overflow verification.
+
+### Release Package (`v0.7.0`)
+- Unpacked MV3 build (`.output/chrome-mv3/`): `30.11 MB` (`background.js`: `264.62 kB`)
+- Distributable ZIP (`.output/rewind-extension-0.7.0-chrome.zip`): `7,591,635` bytes (`7.59 MB`), SHA-256 `8408CCDEC50A9EDF4C7D0F3C3EE503A3D2CFCAECCEB8D4E44619F76B859A4A64`.
+
 ## [0.6.0] - 2026-12-15
 ### Performance & 100k Scalability
 - **INT8 Scalar Vector Quantization (`src/search/quantization.ts`):** Added symmetric per-vector `int8_q1` quantization (`384B + scale` vs `1,536B` Float32, ~4x smaller vectors on disk & in Vault ciphertext) plus packed contiguous `Int8Array` matrix cache (`VectorIndexCache` up to `120,000` vectors) and optional Stage-2 exact Float32 reranking.

@@ -156,6 +156,7 @@ export const VaultLockView: React.FC<VaultLockViewProps> = ({ vaultStatus }) => 
                 type="password"
                 value={newPassword}
                 onChange={(e) => setNewPassword(e.target.value)}
+                aria-label="New vault password"
                 placeholder={`Min ${MIN_VAULT_PASSWORD_LENGTH} characters`}
                 className="w-full px-2.5 py-1.5 rounded border border-[var(--rw-border)] bg-[var(--rw-bg)] text-xs"
               />
@@ -168,10 +169,14 @@ export const VaultLockView: React.FC<VaultLockViewProps> = ({ vaultStatus }) => 
                 type="password"
                 value={confirmNewPassword}
                 onChange={(e) => setConfirmNewPassword(e.target.value)}
+                aria-label="Confirm new vault password"
                 placeholder="Re-enter new password"
                 className="w-full px-2.5 py-1.5 rounded border border-[var(--rw-border)] bg-[var(--rw-bg)] text-xs"
               />
             </label>
+            <p className="text-[10px] text-[var(--rw-text-muted)] leading-snug">
+              Note: Recovery rewraps your password only; your 256-bit recovery key stays active until you disable Vault.
+            </p>
             <div className="flex gap-2 pt-1">
               <button
                 type="submit"

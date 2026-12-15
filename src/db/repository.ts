@@ -92,9 +92,23 @@ function buildKeywordEntries(
 
 export class RewindRepository {
   public readonly vault: VaultManager;
+  private readonly docWriteLocks = new Map<string, Promise<unknown>>();
 
   constructor(private readonly db: RewindDatabase, vault?: VaultManager) {
     this.vault = vault ?? new VaultManager(db);
+  }
+
+  private async withDocumentWriteLock<T>(documentId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.docWriteLocks.get(documentId) ?? Promise.resolve();
+    const run = prev.catch(() => undefined).then(fn);
+    this.docWriteLocks.set(documentId, run);
+    try {
+      return await run;
+    } finally {
+      if (this.docWriteLocks.get(documentId) === run) {
+        this.docWriteLocks.delete(documentId);
+      }
+    }
   }
 
   async init(): Promise<void> {
@@ -179,8 +193,18 @@ export class RewindRepository {
   async upsertCapturedPage(input: UpsertCapturedPageInput): Promise<UpsertCapturedPageResult> {
     await this.vault.ensureSynced();
     this.vault.assertReadable();
-    const now = input.visitedAt ?? Date.now();
     const documentId = await computeDocumentId(input.normalizedUrl);
+    return this.withDocumentWriteLock(documentId, () =>
+      this.upsertCapturedPageUnlocked(documentId, input),
+    );
+  }
+
+  private async upsertCapturedPageUnlocked(
+    documentId: string,
+    input: UpsertCapturedPageInput,
+  ): Promise<UpsertCapturedPageResult> {
+    this.vault.assertReadable();
+    const now = input.visitedAt ?? Date.now();
     const contentHash = await computeContentHash(input.title, input.text);
     const category =
       input.categoryHint ??
@@ -767,6 +791,13 @@ export class RewindRepository {
   async deleteDocumentCascade(documentId: string): Promise<boolean> {
     await this.vault.ensureSynced();
     this.vault.assertReadable();
+    return this.withDocumentWriteLock(documentId, () =>
+      this.deleteDocumentCascadeUnlocked(documentId),
+    );
+  }
+
+  private async deleteDocumentCascadeUnlocked(documentId: string): Promise<boolean> {
+    this.vault.assertReadable();
 
     const existing = await this.db.documents.get(documentId);
     if (!existing) return false;
@@ -969,7 +1000,7 @@ export class RewindRepository {
       for (const doc of oldestFirst) {
         if (stats.estimatedBytes <= budgetBytes) break;
         const approxDocBytes =
-          doc.charCount * 2 + doc.chunkCount * (384 * 4 + 600) + 1024;
+          doc.charCount * 2 + doc.chunkCount * (384 + 650) + 1024;
         if (await this.deleteDocumentCascade(doc.id)) {
           deletedCount++;
           stats.estimatedBytes = Math.max(0, stats.estimatedBytes - approxDocBytes);
@@ -1014,8 +1045,10 @@ export class RewindRepository {
     }
 
     if (estimatedBytes === 0) {
+      const edgeCount = await this.db.graphEdges.count();
       if (this.vault.isLockedOrMigrating()) {
-        estimatedBytes = documentCount * 2048 + chunkCount * 700 + embeddingCount * 384 * 4;
+        estimatedBytes =
+          documentCount * 2048 + chunkCount * 700 + embeddingCount * 420 + edgeCount * 192;
       } else {
         const [rawDocs, rawVersions] = await Promise.all([
           this.db.documents.toArray(),
@@ -1027,9 +1060,10 @@ export class RewindRepository {
         );
         const textBytes = docs.reduce((sum, d) => sum + d.charCount * 2 + d.title.length * 2 + 512, 0);
         const versionBytes = versions.reduce((sum, v) => sum + v.charCount * 2 + 256, 0);
-        const vectorBytes = embeddingCount * 384 * 4;
+        const vectorBytes = embeddingCount * 420;
         const chunkBytes = chunkCount * 700;
-        estimatedBytes = textBytes + versionBytes + vectorBytes + chunkBytes;
+        const graphBytes = edgeCount * 192;
+        estimatedBytes = textBytes + versionBytes + vectorBytes + chunkBytes + graphBytes;
       }
     }
 

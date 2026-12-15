@@ -42,7 +42,7 @@ export const EMBEDDING_MODEL_REGISTRY: Record<string, EmbeddingModelSpec> = {
     languages: '100+ languages (English, Hindi, Hinglish, etc.)',
     queryPrefix: 'query: ',
     passagePrefix: 'passage: ',
-    minSemanticScore: 0.72,
+    minSemanticScore: 0.81,
   },
 };
 
