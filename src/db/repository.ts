@@ -23,6 +23,7 @@ import type {
 } from '@/types/domain';
 import { createPortableBackup } from './backup';
 import { DEFAULT_SETTINGS, initializeDatabaseMetadata, type RewindDatabase } from './schema';
+import { VaultLockedError, VaultManager } from './vault-manager';
 
 export interface UpsertCapturedPageInput {
   normalizedUrl: string;
@@ -89,21 +90,38 @@ function buildKeywordEntries(
 }
 
 export class RewindRepository {
-  constructor(private readonly db: RewindDatabase) {}
+  public readonly vault: VaultManager;
+
+  constructor(private readonly db: RewindDatabase, vault?: VaultManager) {
+    this.vault = vault ?? new VaultManager(db);
+  }
 
   async init(): Promise<void> {
     await initializeDatabaseMetadata(this.db);
+    await this.vault.syncStateFromDb();
   }
 
   async getSettings(): Promise<RewindSettings> {
+    await this.vault.ensureSynced();
     const existing = await this.db.settings.get('singleton');
-    if (existing) return existing;
+    if (existing) {
+      return this.vault.decodeSettingsSensitive(existing);
+    }
     const created: RewindSettings = { ...DEFAULT_SETTINGS, updatedAt: Date.now() };
     await this.db.settings.put(created);
     return created;
   }
 
   async updateSettings(patch: Partial<Omit<RewindSettings, 'id'>>): Promise<RewindSettings> {
+    await this.vault.ensureSynced();
+    const sensitiveTouch =
+      'perSiteDisabledDomains' in patch ||
+      'geminiApiKey' in patch ||
+      'recordingEnabled' in patch ||
+      'cloudAiEnabled' in patch;
+    if (sensitiveTouch) {
+      this.vault.assertReadable();
+    }
     const current = await this.getSettings();
     const sanitizedPatch = { ...patch };
     // Incognito recording remains disabled per privacy policy
@@ -116,29 +134,49 @@ export class RewindRepository {
       id: 'singleton',
       updatedAt: Date.now(),
     };
-    await this.db.settings.put(next);
+    const stored = this.vault.isUnlocked()
+      ? await this.vault.encodeSettingsSensitive(next)
+      : next;
+    await this.db.settings.put(stored);
+    await this.vault.syncStateFromDb();
     return next;
   }
 
   async getBlockedDomains(): Promise<BlockedDomainRecord[]> {
-    return this.db.blockedDomains.orderBy('addedAt').reverse().toArray();
+    await this.vault.ensureSynced();
+    this.vault.assertReadable();
+    const rows = await this.db.blockedDomains.toArray();
+    const decoded = await Promise.all(rows.map((r) => this.vault.decodeBlockedDomain(r)));
+    decoded.sort((a, b) => b.addedAt - a.addedAt);
+    return decoded;
   }
 
   async addBlockedDomain(rawDomain: string, reason: 'user' | 'default_sensitive' = 'user'): Promise<BlockedDomainRecord | null> {
+    await this.vault.ensureSynced();
+    this.vault.assertReadable();
     const domain = normalizeDomainRule(rawDomain);
     if (!domain) return null;
     const record: BlockedDomainRecord = { domain, reason, addedAt: Date.now() };
-    await this.db.blockedDomains.put(record);
+    const stored = await this.vault.encodeBlockedDomain(record);
+    await this.db.blockedDomains.put(stored);
     return record;
   }
 
   async removeBlockedDomain(rawDomain: string): Promise<void> {
+    await this.vault.ensureSynced();
+    this.vault.assertReadable();
     const domain = normalizeDomainRule(rawDomain);
     if (!domain) return;
+    if (this.vault.isConfigured()) {
+      const blinded = await this.vault.blindTerm(domain);
+      await this.db.blockedDomains.delete(`enc_${blinded.slice(0, 24)}`);
+    }
     await this.db.blockedDomains.delete(domain);
   }
 
   async upsertCapturedPage(input: UpsertCapturedPageInput): Promise<UpsertCapturedPageResult> {
+    await this.vault.ensureSynced();
+    this.vault.assertReadable();
     const now = input.visitedAt ?? Date.now();
     const documentId = await computeDocumentId(input.normalizedUrl);
     const contentHash = await computeContentHash(input.title, input.text);
@@ -152,6 +190,135 @@ export class RewindRepository {
         text: input.text,
       });
 
+    const [existingRaw, settingsRow, existingVersionsRaw] = await Promise.all([
+      this.db.documents.get(documentId),
+      this.getSettings(),
+      this.db.documentVersions.where('documentId').equals(documentId).toArray(),
+    ]);
+    const existing = existingRaw ? await this.vault.decodeDocument(existingRaw) : undefined;
+    const maxVersions = Math.max(0, Math.min(20, settingsRow.maxVersionsPerDoc ?? 5));
+
+    const visitPlain: VisitRecord = {
+      documentId,
+      url: input.normalizedUrl,
+      domain: input.domain,
+      visitedAt: now,
+      referrerDomain: input.referrerDomain,
+      source: 'captured',
+    };
+    const visitStored = await this.vault.encodeVisit(visitPlain);
+
+    if (
+      existing &&
+      existing.source === 'captured' &&
+      existing.contentHash === contentHash &&
+      existing.chunkCount > 0
+    ) {
+      const updatedDocStored = await this.vault.encodeDocument({
+        ...existing,
+        lastVisitedAt: Math.max(existing.lastVisitedAt, now),
+        visitCount: existing.visitCount + 1,
+        updatedAt: now,
+      });
+      await this.db.transaction('rw', [this.db.documents, this.db.visits], async () => {
+        await this.db.visits.add(visitStored);
+        await this.db.documents.put(updatedDocStored);
+      });
+      return {
+        documentId,
+        deduplicatedContent: true,
+        chunkCount: existing.chunkCount,
+      };
+    }
+
+    let snapshotStored: DocumentVersionRecord | undefined;
+    let excessVersionIds: string[] = [];
+    if (
+      existing &&
+      existing.source === 'captured' &&
+      existing.contentHash !== contentHash &&
+      existing.text.trim().length > 0 &&
+      maxVersions > 0
+    ) {
+      const snapshotPlain: DocumentVersionRecord = {
+        id: `ver_${documentId}_${existing.lastVisitedAt}_${existing.contentHash.slice(0, 8)}`,
+        documentId,
+        title: existing.title,
+        description: existing.description,
+        text: existing.text,
+        contentHash: existing.contentHash,
+        charCount: existing.charCount,
+        capturedAt: existing.lastVisitedAt,
+      };
+      snapshotStored = await this.vault.encodeDocumentVersion(snapshotPlain);
+      const decodedVersions = await Promise.all(
+        existingVersionsRaw.map((v) => this.vault.decodeDocumentVersion(v)),
+      );
+      decodedVersions.push(snapshotPlain);
+      decodedVersions.sort((a, b) => a.capturedAt - b.capturedAt);
+      if (decodedVersions.length > maxVersions) {
+        excessVersionIds = decodedVersions
+          .slice(0, decodedVersions.length - maxVersions)
+          .map((v) => v.id);
+      }
+    }
+
+    const rawChunks = chunkDocumentText(input.title, input.text, {
+      targetTokens: 256,
+      overlapTokens: 32,
+    });
+
+    const chunkRecordsPlain: ChunkRecord[] = rawChunks.map((c) => ({
+      id: `${documentId}#${c.chunkIndex}`,
+      documentId,
+      chunkIndex: c.chunkIndex,
+      text: c.text,
+      tokenCount: c.tokenCount,
+      charStart: c.charStart,
+      charEnd: c.charEnd,
+      heading: c.heading,
+    }));
+
+    const keywordEntriesPlain = buildKeywordEntries(
+      documentId,
+      input.title,
+      `${input.description}\n${input.text}`,
+      input.domain,
+    );
+
+    const wordCount = input.text.trim() ? input.text.trim().split(/\s+/).length : 0;
+
+    const docRecordPlain: DocumentRecord = {
+      id: documentId,
+      url: input.normalizedUrl,
+      canonicalUrl: input.canonicalUrl,
+      domain: input.domain,
+      title: input.title,
+      description: input.description,
+      text: input.text,
+      language: input.language,
+      category,
+      contentHash,
+      firstVisitedAt: existing ? Math.min(existing.firstVisitedAt, now) : now,
+      lastVisitedAt: existing ? Math.max(existing.lastVisitedAt, now) : now,
+      visitCount: existing ? existing.visitCount + 1 : 1,
+      wordCount,
+      charCount: input.text.length,
+      originalCharCount: input.originalCharCount,
+      isTruncated: input.isTruncated,
+      source: 'captured',
+      indexingStatus: chunkRecordsPlain.length > 0 ? 'keyword_indexed' : 'fully_indexed',
+      chunkCount: chunkRecordsPlain.length,
+      embeddedChunkCount: 0,
+      updatedAt: now,
+    };
+
+    const [docStored, chunksStored, keywordEntriesStored] = await Promise.all([
+      this.vault.encodeDocument(docRecordPlain),
+      Promise.all(chunkRecordsPlain.map((c) => this.vault.encodeChunk(c))),
+      Promise.all(keywordEntriesPlain.map((k) => this.vault.encodeKeywordEntry(k))),
+    ]);
+
     return this.db.transaction(
       'rw',
       [
@@ -162,74 +329,16 @@ export class RewindRepository {
         this.db.keywordIndex,
         this.db.indexingJobs,
         this.db.documentVersions,
-        this.db.settings,
       ],
       async () => {
-        const existing = await this.db.documents.get(documentId);
-        const settingsRow = await this.db.settings.get('singleton');
-        const maxVersions = Math.max(0, Math.min(20, settingsRow?.maxVersionsPerDoc ?? 5));
-
-        const visit: VisitRecord = {
-          documentId,
-          url: input.normalizedUrl,
-          domain: input.domain,
-          visitedAt: now,
-          referrerDomain: input.referrerDomain,
-          source: 'captured',
-        };
-        await this.db.visits.add(visit);
-
-        if (
-          existing &&
-          existing.source === 'captured' &&
-          existing.contentHash === contentHash &&
-          existing.chunkCount > 0
-        ) {
-          await this.db.documents.update(documentId, {
-            lastVisitedAt: Math.max(existing.lastVisitedAt, now),
-            visitCount: existing.visitCount + 1,
-            updatedAt: now,
-          });
-          return {
-            documentId,
-            deduplicatedContent: true,
-            chunkCount: existing.chunkCount,
-          };
-        }
-
-        // Preserve previous meaningful version snapshot ONLY when contentHash changed on revisit
-        if (
-          existing &&
-          existing.source === 'captured' &&
-          existing.contentHash !== contentHash &&
-          existing.text.trim().length > 0 &&
-          maxVersions > 0
-        ) {
-          const snapshot: DocumentVersionRecord = {
-            id: `ver_${documentId}_${existing.lastVisitedAt}_${existing.contentHash.slice(0, 8)}`,
-            documentId,
-            title: existing.title,
-            description: existing.description,
-            text: existing.text,
-            contentHash: existing.contentHash,
-            charCount: existing.charCount,
-            capturedAt: existing.lastVisitedAt,
-          };
-          await this.db.documentVersions.put(snapshot);
-
-          const storedVersions = await this.db.documentVersions
-            .where('documentId')
-            .equals(documentId)
-            .sortBy('capturedAt');
-          if (storedVersions.length > maxVersions) {
-            const excessIds = storedVersions
-              .slice(0, storedVersions.length - maxVersions)
-              .map((v) => v.id);
-            await this.db.documentVersions.bulkDelete(excessIds);
+        await this.db.visits.add(visitStored);
+        if (snapshotStored) {
+          await this.db.documentVersions.put(snapshotStored);
+          if (excessVersionIds.length > 0) {
+            await this.db.documentVersions.bulkDelete(excessVersionIds);
           }
         }
 
-        // Content is new, updated, or upgrading from history_import metadata_only
         await this.db.chunks.where('documentId').equals(documentId).delete();
         await this.db.embeddings.where('documentId').equals(documentId).delete();
         await this.db.keywordIndex.where('documentId').equals(documentId).delete();
@@ -239,66 +348,16 @@ export class RewindRepository {
           .and((job) => job.status === 'queued' || job.status === 'processing')
           .modify({ status: 'cancelled', updatedAt: now });
 
-        const rawChunks = chunkDocumentText(input.title, input.text, {
-          targetTokens: 256,
-          overlapTokens: 32,
-        });
-
-        const chunkRecords: ChunkRecord[] = rawChunks.map((c) => ({
-          id: `${documentId}#${c.chunkIndex}`,
-          documentId,
-          chunkIndex: c.chunkIndex,
-          text: c.text,
-          tokenCount: c.tokenCount,
-          charStart: c.charStart,
-          charEnd: c.charEnd,
-          heading: c.heading,
-        }));
-
-        const keywordEntries = buildKeywordEntries(
-          documentId,
-          input.title,
-          `${input.description}\n${input.text}`,
-          input.domain,
-        );
-
-        const wordCount = input.text.trim() ? input.text.trim().split(/\s+/).length : 0;
-
-        const docRecord: DocumentRecord = {
-          id: documentId,
-          url: input.normalizedUrl,
-          canonicalUrl: input.canonicalUrl,
-          domain: input.domain,
-          title: input.title,
-          description: input.description,
-          text: input.text,
-          language: input.language,
-          category,
-          contentHash,
-          firstVisitedAt: existing ? Math.min(existing.firstVisitedAt, now) : now,
-          lastVisitedAt: existing ? Math.max(existing.lastVisitedAt, now) : now,
-          visitCount: existing ? existing.visitCount + 1 : 1,
-          wordCount,
-          charCount: input.text.length,
-          originalCharCount: input.originalCharCount,
-          isTruncated: input.isTruncated,
-          source: 'captured',
-          indexingStatus: chunkRecords.length > 0 ? 'keyword_indexed' : 'fully_indexed',
-          chunkCount: chunkRecords.length,
-          embeddedChunkCount: 0,
-          updatedAt: now,
-        };
-
-        await this.db.documents.put(docRecord);
-        if (chunkRecords.length > 0) {
-          await this.db.chunks.bulkPut(chunkRecords);
+        await this.db.documents.put(docStored);
+        if (chunksStored.length > 0) {
+          await this.db.chunks.bulkPut(chunksStored);
         }
-        if (keywordEntries.length > 0) {
-          await this.db.keywordIndex.bulkPut(keywordEntries);
+        if (keywordEntriesStored.length > 0) {
+          await this.db.keywordIndex.bulkPut(keywordEntriesStored);
         }
 
         let enqueuedJobId: string | undefined;
-        if (chunkRecords.length > 0) {
+        if (chunksStored.length > 0) {
           enqueuedJobId = `job_${documentId}_${contentHash.slice(0, 8)}`;
           const job: IndexingJobRecord = {
             id: enqueuedJobId,
@@ -318,7 +377,7 @@ export class RewindRepository {
           documentId,
           deduplicatedContent: false,
           enqueuedJobId,
-          chunkCount: chunkRecords.length,
+          chunkCount: chunksStored.length,
         };
       },
     );
@@ -329,6 +388,8 @@ export class RewindRepository {
    * keyword index entries, and an asynchronous embedding job.
    */
   async upsertPdfDocument(input: UpsertPdfDocumentInput): Promise<UpsertCapturedPageResult> {
+    await this.vault.ensureSynced();
+    this.vault.assertReadable();
     const now = input.visitedAt ?? Date.now();
     const fullText = input.pages.map((p) => `[Page ${p.pageNumber}]\n${p.text}`).join('\n\n');
     const contentHash = await computeContentHash(input.title, fullText);
@@ -337,6 +398,90 @@ export class RewindRepository {
         ? `local-pdf://${contentHash.slice(0, 16)}/${encodeURIComponent(input.fileName)}`
         : input.normalizedUrl;
     const documentId = await computeDocumentId(effectiveUrl);
+
+    const existingRaw = await this.db.documents.get(documentId);
+    const existing = existingRaw ? await this.vault.decodeDocument(existingRaw) : undefined;
+    const visitStored = await this.vault.encodeVisit({
+      documentId,
+      url: effectiveUrl,
+      domain: input.domain,
+      visitedAt: now,
+      source: input.sourceType,
+    });
+
+    if (existing && existing.contentHash === contentHash && existing.chunkCount > 0) {
+      const updatedDocStored = await this.vault.encodeDocument({
+        ...existing,
+        lastVisitedAt: Math.max(existing.lastVisitedAt, now),
+        visitCount: existing.visitCount + 1,
+        updatedAt: now,
+      });
+      await this.db.transaction('rw', [this.db.documents, this.db.visits], async () => {
+        await this.db.visits.add(visitStored);
+        await this.db.documents.put(updatedDocStored);
+      });
+      return {
+        documentId,
+        deduplicatedContent: true,
+        chunkCount: existing.chunkCount,
+      };
+    }
+
+    const rawChunks = chunkPdfPages(input.title, input.pages, {
+      targetTokens: 256,
+      overlapTokens: 32,
+      maxChunksPerDocument: 120,
+    });
+
+    const chunkRecordsPlain: ChunkRecord[] = rawChunks.map((c) => ({
+      id: `${documentId}#${c.chunkIndex}`,
+      documentId,
+      chunkIndex: c.chunkIndex,
+      text: c.text,
+      tokenCount: c.tokenCount,
+      charStart: c.charStart,
+      charEnd: c.charEnd,
+      heading: c.heading,
+      pageNumber: c.pageNumber,
+    }));
+
+    const keywordEntriesPlain = buildKeywordEntries(documentId, input.title, fullText, input.domain);
+    const wordCount = fullText.trim() ? fullText.trim().split(/\s+/).length : 0;
+
+    const docRecordPlain: DocumentRecord = {
+      id: documentId,
+      url: effectiveUrl,
+      domain: input.domain,
+      title: input.title,
+      description: `PDF · ${input.pageCount} page${input.pageCount === 1 ? '' : 's'}`,
+      text: fullText,
+      category: 'documentation',
+      contentHash,
+      firstVisitedAt: existing ? Math.min(existing.firstVisitedAt, now) : now,
+      lastVisitedAt: existing ? Math.max(existing.lastVisitedAt, now) : now,
+      visitCount: existing ? existing.visitCount + 1 : 1,
+      wordCount,
+      charCount: fullText.length,
+      originalCharCount: input.originalCharCount,
+      isTruncated: input.isTruncated,
+      source: input.sourceType,
+      indexingStatus: chunkRecordsPlain.length > 0 ? 'keyword_indexed' : 'metadata_only',
+      chunkCount: chunkRecordsPlain.length,
+      embeddedChunkCount: 0,
+      pdfMeta: {
+        pageCount: input.pageCount,
+        indexedPages: input.indexedPages,
+        fileSizeBytes: input.fileSizeBytes,
+        isScannedLikely: input.isScannedLikely,
+      },
+      updatedAt: now,
+    };
+
+    const [docStored, chunksStored, keywordEntriesStored] = await Promise.all([
+      this.vault.encodeDocument(docRecordPlain),
+      Promise.all(chunkRecordsPlain.map((c) => this.vault.encodeChunk(c))),
+      Promise.all(keywordEntriesPlain.map((k) => this.vault.encodeKeywordEntry(k))),
+    ]);
 
     return this.db.transaction(
       'rw',
@@ -349,29 +494,7 @@ export class RewindRepository {
         this.db.indexingJobs,
       ],
       async () => {
-        const existing = await this.db.documents.get(documentId);
-
-        await this.db.visits.add({
-          documentId,
-          url: effectiveUrl,
-          domain: input.domain,
-          visitedAt: now,
-          source: input.sourceType,
-        });
-
-        if (existing && existing.contentHash === contentHash && existing.chunkCount > 0) {
-          await this.db.documents.update(documentId, {
-            lastVisitedAt: Math.max(existing.lastVisitedAt, now),
-            visitCount: existing.visitCount + 1,
-            updatedAt: now,
-          });
-          return {
-            documentId,
-            deduplicatedContent: true,
-            chunkCount: existing.chunkCount,
-          };
-        }
-
+        await this.db.visits.add(visitStored);
         await this.db.chunks.where('documentId').equals(documentId).delete();
         await this.db.embeddings.where('documentId').equals(documentId).delete();
         await this.db.keywordIndex.where('documentId').equals(documentId).delete();
@@ -381,66 +504,16 @@ export class RewindRepository {
           .and((job) => job.status === 'queued' || job.status === 'processing')
           .modify({ status: 'cancelled', updatedAt: now });
 
-        const rawChunks = chunkPdfPages(input.title, input.pages, {
-          targetTokens: 256,
-          overlapTokens: 32,
-          maxChunksPerDocument: 120,
-        });
-
-        const chunkRecords: ChunkRecord[] = rawChunks.map((c) => ({
-          id: `${documentId}#${c.chunkIndex}`,
-          documentId,
-          chunkIndex: c.chunkIndex,
-          text: c.text,
-          tokenCount: c.tokenCount,
-          charStart: c.charStart,
-          charEnd: c.charEnd,
-          heading: c.heading,
-          pageNumber: c.pageNumber,
-        }));
-
-        const keywordEntries = buildKeywordEntries(documentId, input.title, fullText, input.domain);
-        const wordCount = fullText.trim() ? fullText.trim().split(/\s+/).length : 0;
-
-        const docRecord: DocumentRecord = {
-          id: documentId,
-          url: effectiveUrl,
-          domain: input.domain,
-          title: input.title,
-          description: `PDF · ${input.pageCount} page${input.pageCount === 1 ? '' : 's'}`,
-          text: fullText,
-          category: 'documentation',
-          contentHash,
-          firstVisitedAt: existing ? Math.min(existing.firstVisitedAt, now) : now,
-          lastVisitedAt: existing ? Math.max(existing.lastVisitedAt, now) : now,
-          visitCount: existing ? existing.visitCount + 1 : 1,
-          wordCount,
-          charCount: fullText.length,
-          originalCharCount: input.originalCharCount,
-          isTruncated: input.isTruncated,
-          source: input.sourceType,
-          indexingStatus: chunkRecords.length > 0 ? 'keyword_indexed' : 'metadata_only',
-          chunkCount: chunkRecords.length,
-          embeddedChunkCount: 0,
-          pdfMeta: {
-            pageCount: input.pageCount,
-            indexedPages: input.indexedPages,
-            fileSizeBytes: input.fileSizeBytes,
-            isScannedLikely: input.isScannedLikely,
-          },
-          updatedAt: now,
-        };
-
-        await this.db.documents.put(docRecord);
-        if (chunkRecords.length > 0) {
-          await this.db.chunks.bulkPut(chunkRecords);
+        await this.db.documents.put(docStored);
+        if (chunksStored.length > 0) {
+          await this.db.chunks.bulkPut(chunksStored);
         }
-        if (keywordEntries.length > 0) {
-          await this.db.keywordIndex.bulkPut(keywordEntries);
+        if (keywordEntriesStored.length > 0) {
+          await this.db.keywordIndex.bulkPut(keywordEntriesStored);
         }
 
         let enqueuedJobId: string | undefined;
-        if (chunkRecords.length > 0) {
+        if (chunksStored.length > 0) {
           enqueuedJobId = `job_${documentId}_${contentHash.slice(0, 8)}`;
           await this.db.indexingJobs.put({
             id: enqueuedJobId,
@@ -459,7 +532,7 @@ export class RewindRepository {
           documentId,
           deduplicatedContent: false,
           enqueuedJobId,
-          chunkCount: chunkRecords.length,
+          chunkCount: chunksStored.length,
         };
       },
     );
@@ -479,12 +552,15 @@ export class RewindRepository {
       visitCount?: number;
     }>,
   ): Promise<{ imported: number; skippedExisting: number }> {
+    await this.vault.ensureSynced();
+    this.vault.assertReadable();
     let imported = 0;
     let skippedExisting = 0;
 
     for (const item of items) {
       const documentId = await computeDocumentId(item.normalizedUrl);
-      const existing = await this.db.documents.get(documentId);
+      const existingRaw = await this.db.documents.get(documentId);
+      const existing = existingRaw ? await this.vault.decodeDocument(existingRaw) : undefined;
       if (existing && existing.source === 'captured') {
         skippedExisting++;
         continue;
@@ -498,45 +574,53 @@ export class RewindRepository {
         title,
         text: '',
       });
-      const keywordEntries = buildKeywordEntries(documentId, title, '', item.domain);
+      const keywordEntriesPlain = buildKeywordEntries(documentId, title, '', item.domain);
+
+      const docPlain: DocumentRecord = {
+        id: documentId,
+        url: item.normalizedUrl,
+        domain: item.domain,
+        title,
+        description: 'Imported from browser history (metadata only — no historical page body).',
+        text: '',
+        category,
+        contentHash,
+        firstVisitedAt: existing ? Math.min(existing.firstVisitedAt, item.visitedAt) : item.visitedAt,
+        lastVisitedAt: existing ? Math.max(existing.lastVisitedAt, item.visitedAt) : item.visitedAt,
+        visitCount: Math.max(existing?.visitCount ?? 0, item.visitCount ?? 1),
+        wordCount: 0,
+        charCount: 0,
+        originalCharCount: 0,
+        isTruncated: false,
+        source: 'history_import',
+        indexingStatus: 'metadata_only',
+        chunkCount: 0,
+        embeddedChunkCount: 0,
+        updatedAt: Date.now(),
+      };
+      const visitPlain: VisitRecord = {
+        documentId,
+        url: item.normalizedUrl,
+        domain: item.domain,
+        visitedAt: item.visitedAt,
+        source: 'history_import',
+      };
+
+      const [docStored, visitStored, keywordEntriesStored] = await Promise.all([
+        this.vault.encodeDocument(docPlain),
+        this.vault.encodeVisit(visitPlain),
+        Promise.all(keywordEntriesPlain.map((k) => this.vault.encodeKeywordEntry(k))),
+      ]);
 
       await this.db.transaction(
         'rw',
         [this.db.documents, this.db.visits, this.db.keywordIndex],
         async () => {
-          const docRecord: DocumentRecord = {
-            id: documentId,
-            url: item.normalizedUrl,
-            domain: item.domain,
-            title,
-            description: 'Imported from browser history (metadata only — no historical page body).',
-            text: '',
-            category,
-            contentHash,
-            firstVisitedAt: existing ? Math.min(existing.firstVisitedAt, item.visitedAt) : item.visitedAt,
-            lastVisitedAt: existing ? Math.max(existing.lastVisitedAt, item.visitedAt) : item.visitedAt,
-            visitCount: Math.max(existing?.visitCount ?? 0, item.visitCount ?? 1),
-            wordCount: 0,
-            charCount: 0,
-            originalCharCount: 0,
-            isTruncated: false,
-            source: 'history_import',
-            indexingStatus: 'metadata_only',
-            chunkCount: 0,
-            embeddedChunkCount: 0,
-            updatedAt: Date.now(),
-          };
-          await this.db.documents.put(docRecord);
-          await this.db.visits.add({
-            documentId,
-            url: item.normalizedUrl,
-            domain: item.domain,
-            visitedAt: item.visitedAt,
-            source: 'history_import',
-          });
+          await this.db.documents.put(docStored);
+          await this.db.visits.add(visitStored);
           await this.db.keywordIndex.where('documentId').equals(documentId).delete();
-          if (keywordEntries.length > 0) {
-            await this.db.keywordIndex.bulkPut(keywordEntries);
+          if (keywordEntriesStored.length > 0) {
+            await this.db.keywordIndex.bulkPut(keywordEntriesStored);
           }
         },
       );
@@ -551,36 +635,44 @@ export class RewindRepository {
     model: string,
     embeddings: Array<{ chunkId: string; vector: Float32Array }>,
   ): Promise<void> {
+    await this.vault.ensureSynced();
+    this.vault.assertReadable();
     const now = Date.now();
+    const doc = await this.db.documents.get(documentId);
+    if (!doc) return;
+
+    const rawRecords: EmbeddingRecord[] = embeddings.map((e) => {
+      const copy = new Float32Array(e.vector);
+      return {
+        chunkId: e.chunkId,
+        documentId,
+        model,
+        dimensions: copy.length,
+        vectorFormat: 'float32',
+        vector: copy.buffer,
+        createdAt: now,
+      };
+    });
+    const storedRecords = await Promise.all(rawRecords.map((r) => this.vault.encodeEmbedding(r)));
+
     await this.db.transaction(
       'rw',
       [this.db.embeddings, this.db.documents],
       async () => {
-        const doc = await this.db.documents.get(documentId);
-        if (!doc) return; // Document was deleted while embedding ran
-
-        const records: EmbeddingRecord[] = embeddings.map((e) => {
-          const copy = new Float32Array(e.vector);
-          return {
-            chunkId: e.chunkId,
-            documentId,
-            model,
-            dimensions: copy.length,
-            vector: copy.buffer,
-            createdAt: now,
-          };
-        });
+        const latestDoc = await this.db.documents.get(documentId);
+        if (!latestDoc) return; // Document was deleted while embedding ran
 
         await this.db.embeddings.where('documentId').equals(documentId).delete();
-        if (records.length > 0) {
-          await this.db.embeddings.bulkPut(records);
+        if (storedRecords.length > 0) {
+          await this.db.embeddings.bulkPut(storedRecords);
         }
 
         await this.db.documents.update(documentId, {
-          embeddedChunkCount: records.length,
+          embeddedChunkCount: storedRecords.length,
           indexingStatus:
-            records.length >= doc.chunkCount && doc.chunkCount > 0 ? 'fully_indexed' : 'keyword_indexed',
-          updatedAt: now,
+            storedRecords.length >= latestDoc.chunkCount && latestDoc.chunkCount > 0
+              ? 'fully_indexed'
+              : 'keyword_indexed',
         });
       },
     );
@@ -590,24 +682,43 @@ export class RewindRepository {
     previousModelId: string;
     requeuedDocuments: number;
   }> {
+    await this.vault.ensureSynced();
+    this.vault.assertReadable();
     const now = Date.now();
     const current = await this.getSettings();
     const previousModelId = current.embeddingModel;
+
+    const nextSettings: RewindSettings = {
+      ...current,
+      embeddingModel: targetModelId,
+      updatedAt: now,
+    };
+    const storedSettings = this.vault.isUnlocked()
+      ? await this.vault.encodeSettingsSensitive(nextSettings)
+      : nextSettings;
+
+    const rawEmbs = await this.db.embeddings.toArray();
+    const decodedEmbs = await Promise.all(rawEmbs.map((e) => this.vault.decodeEmbedding(e)));
+    const incompatibleChunkIds: string[] = [];
+    const matchingByDoc = new Map<string, number>();
+    for (const emb of decodedEmbs) {
+      if (emb.model !== targetModelId) {
+        incompatibleChunkIds.push(emb.chunkId);
+      } else {
+        matchingByDoc.set(emb.documentId, (matchingByDoc.get(emb.documentId) ?? 0) + 1);
+      }
+    }
 
     return this.db.transaction(
       'rw',
       [this.db.settings, this.db.documents, this.db.embeddings, this.db.indexingJobs],
       async () => {
-        await this.db.settings.put({
-          ...current,
-          embeddingModel: targetModelId,
-          updatedAt: now,
-        });
+        await this.db.settings.put(storedSettings);
 
-        // Remove incompatible embeddings from prior models while preserving all documents, visits, chunks, and keyword index
-        await this.db.embeddings.filter((e) => e.model !== targetModelId).delete();
+        if (incompatibleChunkIds.length > 0) {
+          await this.db.embeddings.bulkDelete(incompatibleChunkIds);
+        }
 
-        // Cancel pending/processing jobs from prior model runs
         await this.db.indexingJobs
           .filter((j) => j.status === 'queued' || j.status === 'processing')
           .modify({ status: 'cancelled', updatedAt: now });
@@ -617,23 +728,17 @@ export class RewindRepository {
 
         for (const doc of docs) {
           if (doc.chunkCount <= 0) continue;
-          const matchingEmbCount = await this.db.embeddings
-            .where('documentId')
-            .equals(doc.id)
-            .and((e) => e.model === targetModelId)
-            .count();
+          const matchingEmbCount = matchingByDoc.get(doc.id) ?? 0;
 
           if (matchingEmbCount >= doc.chunkCount) {
             await this.db.documents.update(doc.id, {
               embeddedChunkCount: matchingEmbCount,
               indexingStatus: 'fully_indexed',
-              updatedAt: now,
             });
           } else {
             await this.db.documents.update(doc.id, {
               embeddedChunkCount: matchingEmbCount,
               indexingStatus: 'keyword_indexed',
-              updatedAt: now,
             });
             await this.db.indexingJobs.put({
               id: `reembed_${doc.id}_${targetModelId.replace(/[^a-z0-9]/gi, '_').slice(0, 24)}`,
@@ -656,6 +761,82 @@ export class RewindRepository {
   }
 
   async deleteDocumentCascade(documentId: string): Promise<boolean> {
+    await this.vault.ensureSynced();
+    this.vault.assertReadable();
+
+    const existing = await this.db.documents.get(documentId);
+    if (!existing) return false;
+
+    const allMessagesRaw = await this.db.messages.toArray();
+    const decodedMessages = await Promise.all(allMessagesRaw.map((m) => this.vault.decodeChatMessage(m)));
+    const modifiedMessages: ChatMessageRecord[] = [];
+    for (const msg of decodedMessages) {
+      if (!msg.citations.some((c) => c.documentId === documentId)) continue;
+      const removed = msg.citations.filter((c) => c.documentId === documentId);
+      const nextCitations = msg.citations.filter((c) => c.documentId !== documentId);
+      let nextContent = msg.content;
+      if (msg.role === 'assistant' && removed.length > 0) {
+        if (nextCitations.length === 0) {
+          nextContent = '[Response redacted: referenced browsing memory was deleted by the user.]';
+        } else {
+          const lines = msg.content.split('\n');
+          const filteredLines = lines.filter(
+            (line) =>
+              !removed.some(
+                (c) =>
+                  (c.title && line.includes(c.title)) ||
+                  (c.snippet && c.snippet.length >= 16 && line.includes(c.snippet.slice(0, 32))),
+              ),
+          );
+          nextContent =
+            filteredLines.join('\n').trim() ||
+            '[Response partially redacted after memory deletion.]';
+        }
+      }
+      modifiedMessages.push({
+        ...msg,
+        citations: nextCitations,
+        content: nextContent,
+      });
+    }
+    const storedRedactedMessages = await Promise.all(
+      modifiedMessages.map((m) => this.vault.encodeChatMessage(m)),
+    );
+
+    const links = await this.db.collectionItems.where('documentId').equals(documentId).toArray();
+    const affectedColIds = [...new Set(links.map((l) => l.collectionId))];
+    const decodedColsById = new Map<string, CollectionRecord>();
+    if (affectedColIds.length > 0) {
+      const rawCols = await this.db.collections.bulkGet(affectedColIds);
+      for (const rawCol of rawCols) {
+        if (rawCol) {
+          decodedColsById.set(rawCol.id, await this.vault.decodeCollection(rawCol));
+        }
+      }
+    }
+
+    const colUpdates: CollectionRecord[] = [];
+    const colDeletes: string[] = [];
+    if (affectedColIds.length > 0) {
+      for (const cid of affectedColIds) {
+        const col = decodedColsById.get(cid);
+        if (!col) continue;
+        const allForCol = await this.db.collectionItems.where('collectionId').equals(cid).toArray();
+        const remainingCount = allForCol.filter((i) => i.documentId !== documentId).length;
+        if (col.kind === 'auto' && remainingCount === 0) {
+          colDeletes.push(cid);
+        } else {
+          colUpdates.push(
+            await this.vault.encodeCollection({
+              ...col,
+              documentCount: remainingCount,
+              updatedAt: Date.now(),
+            }),
+          );
+        }
+      }
+    }
+
     return this.db.transaction(
       'rw',
       [
@@ -672,9 +853,6 @@ export class RewindRepository {
         this.db.documentVersions,
       ],
       async () => {
-        const existing = await this.db.documents.get(documentId);
-        if (!existing) return false;
-
         await this.db.documents.delete(documentId);
         await this.db.visits.where('documentId').equals(documentId).delete();
         await this.db.chunks.where('documentId').equals(documentId).delete();
@@ -685,60 +863,28 @@ export class RewindRepository {
         await this.db.graphEdges.where('targetDocId').equals(documentId).delete();
         await this.db.documentVersions.where('documentId').equals(documentId).delete();
 
-        const links = await this.db.collectionItems.where('documentId').equals(documentId).toArray();
         if (links.length > 0) {
           await this.db.collectionItems.where('documentId').equals(documentId).delete();
-          for (const link of links) {
-            const remainingCount = await this.db.collectionItems
-              .where('collectionId')
-              .equals(link.collectionId)
-              .count();
-            const col = await this.db.collections.get(link.collectionId);
-            if (!col) continue;
-            if (col.kind === 'auto' && remainingCount === 0) {
-              await this.db.collections.delete(col.id);
-            } else {
-              await this.db.collections.update(col.id, {
-                documentCount: remainingCount,
-                updatedAt: Date.now(),
-              });
-            }
-          }
         }
-
-        // Scrub deleted memory citations AND stored answer excerpts from conversation messages
-        await this.db.messages
-          .filter((m) => m.citations.some((c) => c.documentId === documentId))
-          .modify((msg) => {
-            const removed = msg.citations.filter((c) => c.documentId === documentId);
-            msg.citations = msg.citations.filter((c) => c.documentId !== documentId);
-            if (msg.role === 'assistant' && removed.length > 0) {
-              if (msg.citations.length === 0) {
-                msg.content =
-                  '[Response redacted: referenced browsing memory was deleted by the user.]';
-              } else {
-                // Remove lines citing the deleted title/domain/snippet so deleted info does not persist
-                const lines = msg.content.split('\n');
-                const filteredLines = lines.filter(
-                  (line) =>
-                    !removed.some(
-                      (c) =>
-                        (c.title && line.includes(c.title)) ||
-                        (c.snippet && c.snippet.length >= 16 && line.includes(c.snippet.slice(0, 32))),
-                    ),
-                );
-                msg.content =
-                  filteredLines.join('\n').trim() ||
-                  '[Response partially redacted after memory deletion.]';
-              }
-            }
-          });
+        if (colDeletes.length > 0) {
+          await this.db.collections.bulkDelete(colDeletes);
+        }
+        if (colUpdates.length > 0) {
+          await this.db.collections.bulkPut(colUpdates);
+        }
+        if (storedRedactedMessages.length > 0) {
+          await this.db.messages.bulkPut(storedRedactedMessages);
+        }
         return true;
       },
     );
   }
 
   async clearAllData(resetSettings = false): Promise<void> {
+    await this.vault.ensureSynced();
+    if (!resetSettings) {
+      this.vault.assertReadable();
+    }
     await this.db.transaction(
       'rw',
       [
@@ -756,6 +902,7 @@ export class RewindRepository {
         this.db.documentVersions,
         this.db.blockedDomains,
         this.db.settings,
+        this.db.schemaMeta,
       ],
       async () => {
         await Promise.all([
@@ -775,19 +922,33 @@ export class RewindRepository {
         if (resetSettings) {
           await this.db.blockedDomains.clear();
           await this.db.settings.put({ ...DEFAULT_SETTINGS, updatedAt: Date.now() });
+          await this.db.schemaMeta.bulkDelete([
+            'vault_state',
+            'vault_header',
+            'vault_migration_journal',
+          ]);
         }
       },
     );
+    if (resetSettings) {
+      this.vault.lock('factory_reset');
+      await this.vault.syncStateFromDb();
+    }
   }
 
   async enforceRetentionAndBudget(now = Date.now()): Promise<{ deletedCount: number }> {
+    await this.vault.ensureSynced();
+    if (this.vault.isLockedOrMigrating()) {
+      return { deletedCount: 0 };
+    }
     const settings = await this.getSettings();
     let deletedCount = 0;
 
     // 1. Time-based retention cleanup
     if (settings.retentionDays > 0) {
       const cutoff = now - settings.retentionDays * 24 * 60 * 60 * 1000;
-      const expiredDocs = await this.db.documents.where('lastVisitedAt').below(cutoff).toArray();
+      const allDocs = await this.vault.decodeDocuments(await this.db.documents.toArray());
+      const expiredDocs = allDocs.filter((d) => d.lastVisitedAt < cutoff);
       for (const doc of expiredDocs) {
         if (await this.deleteDocumentCascade(doc.id)) {
           deletedCount++;
@@ -797,9 +958,10 @@ export class RewindRepository {
 
     // 2. Storage budget cleanup (evict oldest visited documents if above budget)
     const budgetBytes = Math.max(10, settings.storageBudgetMb) * 1024 * 1024;
-    let stats = await this.getStorageStats();
+    const stats = await this.getStorageStats();
     if (stats.estimatedBytes > budgetBytes) {
-      const oldestFirst = await this.db.documents.orderBy('lastVisitedAt').toArray();
+      const oldestFirst = await this.vault.decodeDocuments(await this.db.documents.toArray());
+      oldestFirst.sort((a, b) => a.lastVisitedAt - b.lastVisitedAt);
       for (const doc of oldestFirst) {
         if (stats.estimatedBytes <= budgetBytes) break;
         const approxDocBytes =
@@ -815,6 +977,7 @@ export class RewindRepository {
   }
 
   async getStorageStats(): Promise<StorageStats> {
+    await this.vault.ensureSynced();
     const [
       documentCount,
       visitCount,
@@ -847,15 +1010,23 @@ export class RewindRepository {
     }
 
     if (estimatedBytes === 0) {
-      const [docs, versions] = await Promise.all([
-        this.db.documents.toArray(),
-        this.db.documentVersions.toArray(),
-      ]);
-      const textBytes = docs.reduce((sum, d) => sum + d.charCount * 2 + d.title.length * 2 + 512, 0);
-      const versionBytes = versions.reduce((sum, v) => sum + v.charCount * 2 + 256, 0);
-      const vectorBytes = embeddingCount * 384 * 4;
-      const chunkBytes = chunkCount * 700;
-      estimatedBytes = textBytes + versionBytes + vectorBytes + chunkBytes;
+      if (this.vault.isLockedOrMigrating()) {
+        estimatedBytes = documentCount * 2048 + chunkCount * 700 + embeddingCount * 384 * 4;
+      } else {
+        const [rawDocs, rawVersions] = await Promise.all([
+          this.db.documents.toArray(),
+          this.db.documentVersions.toArray(),
+        ]);
+        const docs = await this.vault.decodeDocuments(rawDocs);
+        const versions = await Promise.all(
+          rawVersions.map((v) => this.vault.decodeDocumentVersion(v)),
+        );
+        const textBytes = docs.reduce((sum, d) => sum + d.charCount * 2 + d.title.length * 2 + 512, 0);
+        const versionBytes = versions.reduce((sum, v) => sum + v.charCount * 2 + 256, 0);
+        const vectorBytes = embeddingCount * 384 * 4;
+        const chunkBytes = chunkCount * 700;
+        estimatedBytes = textBytes + versionBytes + vectorBytes + chunkBytes;
+      }
     }
 
     return {
@@ -877,10 +1048,13 @@ export class RewindRepository {
     domain?: string;
     category?: PageCategory;
   } = {}): Promise<{ documents: DocumentRecord[]; visitsByDoc: Record<string, VisitRecord[]>; total: number }> {
+    await this.vault.ensureSynced();
+    this.vault.assertReadable();
     const limit = options.limit ?? 50;
     const offset = options.offset ?? 0;
 
-    let allDocs = await this.db.documents.orderBy('lastVisitedAt').reverse().toArray();
+    let allDocs = await this.vault.decodeDocuments(await this.db.documents.toArray());
+    allDocs.sort((a, b) => b.lastVisitedAt - a.lastVisitedAt);
     if (options.domain) {
       const target = normalizeDomainRule(options.domain);
       allDocs = allDocs.filter((d) => d.domain === target || d.domain.endsWith(`.${target}`));
@@ -894,23 +1068,31 @@ export class RewindRepository {
     const visitsByDoc: Record<string, VisitRecord[]> = {};
 
     for (const doc of sliced) {
-      visitsByDoc[doc.id] = await this.db.visits
-        .where('documentId')
-        .equals(doc.id)
-        .reverse()
-        .limit(10)
-        .toArray();
+      const rawVisits = await this.db.visits.where('documentId').equals(doc.id).toArray();
+      const decodedVisits = await Promise.all(rawVisits.map((v) => this.vault.decodeVisit(v)));
+      decodedVisits.sort((a, b) => b.visitedAt - a.visitedAt);
+      visitsByDoc[doc.id] = decodedVisits.slice(0, 10);
     }
 
     return { documents: sliced, visitsByDoc, total };
   }
 
   async listConversations(): Promise<ConversationRecord[]> {
-    return this.db.conversations.orderBy('updatedAt').reverse().toArray();
+    await this.vault.ensureSynced();
+    this.vault.assertReadable();
+    const raw = await this.db.conversations.toArray();
+    const decoded = await Promise.all(raw.map((c) => this.vault.decodeConversation(c)));
+    decoded.sort((a, b) => b.updatedAt - a.updatedAt);
+    return decoded;
   }
 
   async getConversationMessages(conversationId: string): Promise<ChatMessageRecord[]> {
-    return this.db.messages.where('conversationId').equals(conversationId).sortBy('createdAt');
+    await this.vault.ensureSynced();
+    this.vault.assertReadable();
+    const raw = await this.db.messages.where('conversationId').equals(conversationId).toArray();
+    const decoded = await Promise.all(raw.map((m) => this.vault.decodeChatMessage(m)));
+    decoded.sort((a, b) => a.createdAt - b.createdAt);
+    return decoded;
   }
 
   async saveConversationTurn(
@@ -919,20 +1101,31 @@ export class RewindRepository {
     userMessage: ChatMessageRecord,
     assistantMessage: ChatMessageRecord,
   ): Promise<void> {
+    await this.vault.ensureSynced();
+    this.vault.assertReadable();
     const now = Date.now();
+    const existingRaw = await this.db.conversations.get(conversationId);
+    const existing = existingRaw ? await this.vault.decodeConversation(existingRaw) : undefined;
+    const convPlain: ConversationRecord = {
+      id: conversationId,
+      title: existing?.title ?? title.slice(0, 80),
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    };
+    const [convStored, userStored, assistantStored] = await Promise.all([
+      this.vault.encodeConversation(convPlain),
+      this.vault.encodeChatMessage(userMessage),
+      this.vault.encodeChatMessage(assistantMessage),
+    ]);
     await this.db.transaction('rw', [this.db.conversations, this.db.messages], async () => {
-      const existing = await this.db.conversations.get(conversationId);
-      await this.db.conversations.put({
-        id: conversationId,
-        title: existing?.title ?? title.slice(0, 80),
-        createdAt: existing?.createdAt ?? now,
-        updatedAt: now,
-      });
-      await this.db.messages.bulkPut([userMessage, assistantMessage]);
+      await this.db.conversations.put(convStored);
+      await this.db.messages.bulkPut([userStored, assistantStored]);
     });
   }
 
   async deleteConversation(conversationId: string): Promise<void> {
+    await this.vault.ensureSynced();
+    this.vault.assertReadable();
     await this.db.transaction('rw', [this.db.conversations, this.db.messages], async () => {
       await this.db.conversations.delete(conversationId);
       await this.db.messages.where('conversationId').equals(conversationId).delete();
@@ -940,29 +1133,40 @@ export class RewindRepository {
   }
 
   async renameConversation(conversationId: string, rawTitle: string): Promise<ConversationRecord | null> {
+    await this.vault.ensureSynced();
+    this.vault.assertReadable();
     const title = rawTitle.trim().slice(0, 100);
     if (!title) throw new Error('Conversation title cannot be empty.');
-    const existing = await this.db.conversations.get(conversationId);
-    if (!existing) return null;
+    const existingRaw = await this.db.conversations.get(conversationId);
+    if (!existingRaw) return null;
+    const existing = await this.vault.decodeConversation(existingRaw);
     const updated: ConversationRecord = {
       ...existing,
       title,
       updatedAt: Date.now(),
     };
-    await this.db.conversations.put(updated);
+    const stored = await this.vault.encodeConversation(updated);
+    await this.db.conversations.put(stored);
     return updated;
   }
 
   async getDocumentVersions(documentId: string): Promise<{
     versions: Array<DocumentVersionRecord & { diffFromPreviousOrCurrent: TextVersionDiff }>;
   }> {
-    const [current, stored] = await Promise.all([
+    await this.vault.ensureSynced();
+    this.vault.assertReadable();
+    const [currentRaw, storedRaw] = await Promise.all([
       this.db.documents.get(documentId),
-      this.db.documentVersions.where('documentId').equals(documentId).sortBy('capturedAt'),
+      this.db.documentVersions.where('documentId').equals(documentId).toArray(),
     ]);
-    if (!current || stored.length === 0) {
+    if (!currentRaw || storedRaw.length === 0) {
       return { versions: [] };
     }
+    const [current, stored] = await Promise.all([
+      this.vault.decodeDocument(currentRaw),
+      Promise.all(storedRaw.map((v) => this.vault.decodeDocumentVersion(v))),
+    ]);
+    stored.sort((a, b) => a.capturedAt - b.capturedAt);
     const orderedNewestFirst = [...stored].reverse();
     const enriched = orderedNewestFirst.map((ver, idx) => {
       const newerText = idx === 0 ? current.text : orderedNewestFirst[idx - 1]!.text;
@@ -980,15 +1184,24 @@ export class RewindRepository {
   async exportDataSafe(
     options: { includeEmbeddings?: boolean; includeConversations?: boolean } = {},
   ): Promise<Record<string, unknown>> {
-    const backup = await createPortableBackup(this.db, {
-      includeEmbeddings: Boolean(options.includeEmbeddings),
-      includeConversations: options.includeConversations ?? true,
-    });
+    await this.vault.ensureSynced();
+    this.vault.assertReadable();
+    const backup = await createPortableBackup(
+      this.db,
+      {
+        includeEmbeddings: Boolean(options.includeEmbeddings),
+        includeConversations: options.includeConversations ?? true,
+      },
+      this.vault,
+    );
     return backup as unknown as Record<string, unknown>;
   }
 
   async listCollections(): Promise<CollectionRecord[]> {
-    const all = await this.db.collections.toArray();
+    await this.vault.ensureSynced();
+    this.vault.assertReadable();
+    const raw = await this.db.collections.toArray();
+    const all = await Promise.all(raw.map((c) => this.vault.decodeCollection(c)));
     all.sort((a, b) => {
       if (a.kind !== b.kind) return a.kind === 'manual' ? -1 : 1;
       return b.updatedAt - a.updatedAt;
@@ -997,16 +1210,21 @@ export class RewindRepository {
   }
 
   async getCollectionDocuments(collectionId: string): Promise<DocumentRecord[]> {
+    await this.vault.ensureSynced();
+    this.vault.assertReadable();
     const links = await this.db.collectionItems.where('collectionId').equals(collectionId).toArray();
     if (links.length === 0) return [];
-    const docs = (await this.db.documents.bulkGet(links.map((l) => l.documentId))).filter(
+    const rawDocs = (await this.db.documents.bulkGet(links.map((l) => l.documentId))).filter(
       Boolean,
     ) as DocumentRecord[];
+    const docs = await this.vault.decodeDocuments(rawDocs);
     docs.sort((a, b) => b.lastVisitedAt - a.lastVisitedAt);
     return docs;
   }
 
   async createCollection(rawName: string): Promise<CollectionRecord> {
+    await this.vault.ensureSynced();
+    this.vault.assertReadable();
     const name = rawName.trim().slice(0, 80);
     if (!name) throw new Error('Collection name is required.');
     const now = Date.now();
@@ -1019,27 +1237,33 @@ export class RewindRepository {
       createdAt: now,
       updatedAt: now,
     };
-    await this.db.collections.put(record);
+    const stored = await this.vault.encodeCollection(record);
+    await this.db.collections.put(stored);
     return record;
   }
 
   async renameCollection(collectionId: string, rawName: string): Promise<CollectionRecord | null> {
+    await this.vault.ensureSynced();
+    this.vault.assertReadable();
     const name = rawName.trim().slice(0, 80);
     if (!name) throw new Error('Collection name cannot be empty.');
-    const existing = await this.db.collections.get(collectionId);
-    if (!existing) return null;
-    // Renaming converts an auto-suggested cluster into an explicit user-curated collection
+    const existingRaw = await this.db.collections.get(collectionId);
+    if (!existingRaw) return null;
+    const existing = await this.vault.decodeCollection(existingRaw);
     const updated: CollectionRecord = {
       ...existing,
       name,
       kind: 'manual',
       updatedAt: Date.now(),
     };
-    await this.db.collections.put(updated);
+    const stored = await this.vault.encodeCollection(updated);
+    await this.db.collections.put(stored);
     return updated;
   }
 
   async deleteCollection(collectionId: string, deleteMemories = false): Promise<void> {
+    await this.vault.ensureSynced();
+    this.vault.assertReadable();
     const links = await this.db.collectionItems.where('collectionId').equals(collectionId).toArray();
     if (deleteMemories) {
       for (const l of links) {
@@ -1053,77 +1277,108 @@ export class RewindRepository {
   }
 
   async addDocumentToCollection(collectionId: string, documentId: string): Promise<void> {
+    await this.vault.ensureSynced();
+    this.vault.assertReadable();
     const now = Date.now();
-    await this.db.transaction(
-      'rw',
-      [this.db.collections, this.db.collectionItems, this.db.documents],
-      async () => {
-        const [col, doc] = await Promise.all([
-          this.db.collections.get(collectionId),
-          this.db.documents.get(documentId),
-        ]);
-        if (!col || !doc) return;
-        await this.db.collectionItems.put({
-          collectionId,
-          documentId,
-          assignmentSource: 'manual',
-          addedAt: now,
-        });
-        const count = await this.db.collectionItems.where('collectionId').equals(collectionId).count();
-        await this.db.collections.update(collectionId, {
-          documentCount: count,
-          updatedAt: now,
-        });
-      },
-    );
+    const [colRaw, docRaw, existingLinks] = await Promise.all([
+      this.db.collections.get(collectionId),
+      this.db.documents.get(documentId),
+      this.db.collectionItems.where('collectionId').equals(collectionId).toArray(),
+    ]);
+    if (!colRaw || !docRaw) return;
+    const col = await this.vault.decodeCollection(colRaw);
+    const hasAlready = existingLinks.some((i) => i.documentId === documentId);
+    const nextCount = hasAlready ? existingLinks.length : existingLinks.length + 1;
+    const [itemStored, colStored] = await Promise.all([
+      this.vault.encodeCollectionItem({
+        collectionId,
+        documentId,
+        assignmentSource: 'manual',
+        addedAt: now,
+      }),
+      this.vault.encodeCollection({
+        ...col,
+        documentCount: nextCount,
+        updatedAt: now,
+      }),
+    ]);
+    await this.db.transaction('rw', [this.db.collections, this.db.collectionItems], async () => {
+      await this.db.collectionItems.put(itemStored);
+      await this.db.collections.put(colStored);
+    });
   }
 
   async removeDocumentFromCollection(collectionId: string, documentId: string): Promise<void> {
+    await this.vault.ensureSynced();
+    this.vault.assertReadable();
     const now = Date.now();
+    const [colRaw, existingLinks] = await Promise.all([
+      this.db.collections.get(collectionId),
+      this.db.collectionItems.where('collectionId').equals(collectionId).toArray(),
+    ]);
+    if (!colRaw) {
+      await this.db.collectionItems.delete([collectionId, documentId]);
+      return;
+    }
+    const col = await this.vault.decodeCollection(colRaw);
+    const remaining = existingLinks.filter((i) => i.documentId !== documentId).length;
+    const colStored =
+      col.kind === 'auto' && remaining === 0
+        ? null
+        : await this.vault.encodeCollection({ ...col, documentCount: remaining, updatedAt: now });
+
     await this.db.transaction('rw', [this.db.collections, this.db.collectionItems], async () => {
       await this.db.collectionItems.delete([collectionId, documentId]);
-      const col = await this.db.collections.get(collectionId);
-      if (!col) return;
-      const count = await this.db.collectionItems.where('collectionId').equals(collectionId).count();
-      if (col.kind === 'auto' && count === 0) {
+      if (!colStored) {
         await this.db.collections.delete(collectionId);
       } else {
-        await this.db.collections.update(collectionId, {
-          documentCount: count,
-          updatedAt: now,
-        });
+        await this.db.collections.put(colStored);
       }
     });
   }
 
   async mergeCollections(sourceId: string, targetId: string): Promise<void> {
+    await this.vault.ensureSynced();
+    this.vault.assertReadable();
     if (sourceId === targetId) return;
     const now = Date.now();
+    const [srcRaw, dstRaw, srcLinksRaw, dstLinksRaw] = await Promise.all([
+      this.db.collections.get(sourceId),
+      this.db.collections.get(targetId),
+      this.db.collectionItems.where('collectionId').equals(sourceId).toArray(),
+      this.db.collectionItems.where('collectionId').equals(targetId).toArray(),
+    ]);
+    if (!srcRaw || !dstRaw) return;
+    const [dst, srcLinks] = await Promise.all([
+      this.vault.decodeCollection(dstRaw),
+      Promise.all(srcLinksRaw.map((item) => this.vault.decodeCollectionItem(item))),
+    ]);
+    const targetItemsPlain: CollectionItemRecord[] = srcLinks.map((item) => ({
+      collectionId: targetId,
+      documentId: item.documentId,
+      assignmentSource: 'manual',
+      score: item.score,
+      addedAt: item.addedAt,
+    }));
+    const dstIds = new Set(dstLinksRaw.map((i) => i.documentId));
+    for (const item of targetItemsPlain) dstIds.add(item.documentId);
+    const [targetItemsStored, dstStored] = await Promise.all([
+      Promise.all(targetItemsPlain.map((i) => this.vault.encodeCollectionItem(i))),
+      this.vault.encodeCollection({
+        ...dst,
+        kind: 'manual',
+        documentCount: dstIds.size,
+        updatedAt: now,
+      }),
+    ]);
+
     await this.db.transaction('rw', [this.db.collections, this.db.collectionItems], async () => {
-      const [src, dst] = await Promise.all([
-        this.db.collections.get(sourceId),
-        this.db.collections.get(targetId),
-      ]);
-      if (!src || !dst) return;
-      const items = await this.db.collectionItems.where('collectionId').equals(sourceId).toArray();
-      const targetItems: CollectionItemRecord[] = items.map((item) => ({
-        collectionId: targetId,
-        documentId: item.documentId,
-        assignmentSource: 'manual',
-        score: item.score,
-        addedAt: item.addedAt,
-      }));
-      if (targetItems.length > 0) {
-        await this.db.collectionItems.bulkPut(targetItems);
+      if (targetItemsStored.length > 0) {
+        await this.db.collectionItems.bulkPut(targetItemsStored);
       }
       await this.db.collectionItems.where('collectionId').equals(sourceId).delete();
       await this.db.collections.delete(sourceId);
-      const count = await this.db.collectionItems.where('collectionId').equals(targetId).count();
-      await this.db.collections.update(targetId, {
-        kind: 'manual',
-        documentCount: count,
-        updatedAt: now,
-      });
+      await this.db.collections.put(dstStored);
     });
   }
 }

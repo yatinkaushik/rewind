@@ -1,4 +1,6 @@
 import type { RewindDatabase } from '@/db/schema';
+import { VaultLockedError, type VaultManager } from '@/db/vault-manager';
+import type { KeywordIndexEntry } from '@/types/domain';
 import { tokenizeText } from './tokenizer';
 
 export interface Bm25Match {
@@ -12,11 +14,13 @@ export interface Bm25Options {
   b?: number;
   titleWeight?: number;
   candidateDocIds?: Set<string>;
+  vault?: VaultManager;
 }
 
 /**
  * Computes BM25 scores over the persisted inverted keywordIndex table.
- * Only reads postings matching query terms, avoiding full-table scans.
+ * Only reads postings matching query terms (plaintext or HMAC-blinded in vault mode),
+ * avoiding full-table scans.
  */
 export async function searchBm25(
   db: RewindDatabase,
@@ -24,6 +28,12 @@ export async function searchBm25(
   totalDocCount: number,
   options: Bm25Options = {},
 ): Promise<Bm25Match[]> {
+  const vault = options.vault;
+  if (vault) {
+    await vault.ensureSynced();
+    vault.assertReadable();
+  }
+
   const queryTerms = Array.from(new Set(tokenizeText(query)));
   if (queryTerms.length === 0 || totalDocCount === 0) return [];
 
@@ -31,15 +41,33 @@ export async function searchBm25(
   const b = options.b ?? 0.75;
   const titleWeight = options.titleWeight ?? 2.2;
 
+  const lookupKeys = await Promise.all(
+    queryTerms.map(async (term) => ({
+      plainTerm: term,
+      lookupKey: vault ? await vault.blindTerm(term) : term,
+    })),
+  );
+  const plainByLookupKey = new Map(lookupKeys.map((k) => [k.lookupKey, k.plainTerm]));
+
   // Query each term with IDBKeyRange.only() in parallel instead of a wide anyOf() cursor span
   const postingsPerTerm = await Promise.all(
-    queryTerms.map((term) => db.keywordIndex.where('term').equals(term).toArray()),
+    lookupKeys.map(({ lookupKey }) => db.keywordIndex.where('term').equals(lookupKey).toArray()),
   );
-  const postings = postingsPerTerm.flat();
-  if (postings.length === 0) return [];
+  const rawPostings = postingsPerTerm.flat();
+  if (rawPostings.length === 0) return [];
 
-  // Group postings by term to compute document frequencies (DF)
-  const postingsByTerm = new Map<string, typeof postings>();
+  const postings: KeywordIndexEntry[] = await Promise.all(
+    rawPostings.map(async (p) => {
+      if (p.enc) {
+        if (!vault) throw new VaultLockedError();
+        return vault.decodeKeywordEntry(p);
+      }
+      return p;
+    }),
+  );
+
+  // Group postings by plain term to compute document frequencies (DF)
+  const postingsByTerm = new Map<string, KeywordIndexEntry[]>();
   let totalDocLengthSample = 0;
   const seenDocsForAvg = new Map<string, number>();
 
@@ -47,9 +75,10 @@ export async function searchBm25(
     if (options.candidateDocIds && !options.candidateDocIds.has(p.documentId)) {
       continue;
     }
-    const list = postingsByTerm.get(p.term);
+    const plainTerm = plainByLookupKey.get(p.term) ?? p.term;
+    const list = postingsByTerm.get(plainTerm);
     if (list) list.push(p);
-    else postingsByTerm.set(p.term, [p]);
+    else postingsByTerm.set(plainTerm, [p]);
 
     if (!seenDocsForAvg.has(p.documentId)) {
       seenDocsForAvg.set(p.documentId, p.docLength);

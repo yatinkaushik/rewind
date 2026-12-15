@@ -1,3 +1,5 @@
+import type { EncryptedEnvelope } from '@/crypto/vault-crypto';
+
 export type PageCategory =
   | 'article'
   | 'documentation'
@@ -48,6 +50,7 @@ export interface DocumentRecord {
   embeddedChunkCount: number;
   pdfMeta?: PdfMetadata;
   updatedAt: number;
+  enc?: EncryptedEnvelope;
 }
 
 export interface VisitRecord {
@@ -58,6 +61,7 @@ export interface VisitRecord {
   visitedAt: number;
   referrerDomain?: string;
   source: DocumentSource;
+  enc?: EncryptedEnvelope;
 }
 
 export interface ChunkRecord {
@@ -70,6 +74,7 @@ export interface ChunkRecord {
   charEnd: number;
   heading?: string;
   pageNumber?: number;
+  enc?: EncryptedEnvelope;
 }
 
 export interface EmbeddingRecord {
@@ -77,16 +82,20 @@ export interface EmbeddingRecord {
   documentId: string;
   model: string;
   dimensions: number;
-  vector: ArrayBuffer; // Float32Array serialized bytes (normalized unit vector)
+  vector: ArrayBuffer; // Float32Array or Int8Array quantized bytes
+  vectorFormat?: 'float32' | 'int8_q1';
+  qScale?: number;
   createdAt: number;
+  enc?: EncryptedEnvelope;
 }
 
 export interface KeywordIndexEntry {
-  term: string;
+  term: string; // Plaintext term OR 64-hex HMAC(K_idx, term) when Vault is active
   documentId: string;
   tf: number; // Term frequency in document
   titleTf: number; // Term frequency in title
   docLength: number; // Total tokens in document
+  enc?: EncryptedEnvelope;
 }
 
 export type JobStatus = 'queued' | 'processing' | 'completed' | 'failed' | 'cancelled';
@@ -122,6 +131,7 @@ export interface CollectionRecord {
   documentCount: number;
   createdAt: number;
   updatedAt: number;
+  enc?: EncryptedEnvelope;
 }
 
 export interface CollectionItemRecord {
@@ -130,6 +140,7 @@ export interface CollectionItemRecord {
   assignmentSource: 'manual' | 'auto';
   score?: number;
   addedAt: number;
+  enc?: EncryptedEnvelope;
 }
 
 export interface GraphEdgeRecord {
@@ -142,6 +153,7 @@ export interface GraphEdgeRecord {
   similarity?: number;
   modelId?: string;
   updatedAt: number;
+  enc?: EncryptedEnvelope;
 }
 
 export interface RelatedMemoryItem {
@@ -161,12 +173,14 @@ export interface DocumentVersionRecord {
   contentHash: string;
   charCount: number;
   capturedAt: number;
+  enc?: EncryptedEnvelope;
 }
 
 export interface BlockedDomainRecord {
-  domain: string; // normalized lowercase hostname or rule
+  domain: string; // normalized lowercase hostname or 'enc_<hmac>' in Vault mode
   reason: 'user' | 'default_sensitive';
   addedAt: number;
+  enc?: EncryptedEnvelope;
 }
 
 export interface ConversationRecord {
@@ -174,6 +188,7 @@ export interface ConversationRecord {
   title: string;
   createdAt: number;
   updatedAt: number;
+  enc?: EncryptedEnvelope;
 }
 
 export interface Citation {
@@ -195,6 +210,7 @@ export interface ChatMessageRecord {
   citations: Citation[];
   insufficientEvidence?: boolean;
   createdAt: number;
+  enc?: EncryptedEnvelope;
 }
 
 export type ThemePreference = 'system' | 'light' | 'dark';
@@ -219,8 +235,29 @@ export interface RewindSettings {
   embeddingModel: string;
   autoCollectionsEnabled: boolean;
   maxVersionsPerDoc?: number;
+  vaultAutoLockMinutes?: number;
   perSiteDisabledDomains: string[];
   updatedAt: number;
+  enc?: EncryptedEnvelope;
+}
+
+export type VaultState =
+  | 'unconfigured'
+  | 'locked'
+  | 'unlocked'
+  | 'migrating_encrypt'
+  | 'migrating_decrypt';
+
+export interface VaultStatusPayload {
+  state: VaultState;
+  autoLockMinutes: number;
+  hasRecoveryKey: boolean;
+  migrationProgress?: {
+    done: number;
+    total: number;
+    stage: string;
+  };
+  lastLockedReason?: string;
 }
 
 export interface SchemaMetaRecord {

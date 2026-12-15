@@ -1,25 +1,44 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
+  Check,
+  Copy,
   Cpu,
   Download,
   History,
+  KeyRound,
+  Lock,
   Plus,
   RotateCcw,
   Shield,
+  ShieldCheck,
   Trash2,
+  Unlock,
   Upload,
   X,
 } from 'lucide-react';
 import { EMBEDDING_MODEL_REGISTRY, getEmbeddingModelSpec } from '@/ai/constants';
+import { MIN_VAULT_PASSWORD_LENGTH } from '@/crypto/vault-crypto';
 import {
   parseAndPreviewBackup,
-  restorePortableBackup,
   type BackupPreviewSummary,
 } from '@/db/backup';
-import { getDb } from '@/db/schema';
-import { sendRuntimeMessage } from '@/lib/messaging';
 import { useRewindStore } from '@/state/useRewindStore';
 import type { ThemePreference } from '@/types/domain';
+
+function evaluatePasswordStrength(pw: string): { label: string; colorClass: string } {
+  if (!pw) return { label: '', colorClass: '' };
+  if (pw.length < MIN_VAULT_PASSWORD_LENGTH) {
+    return { label: `Too short (min ${MIN_VAULT_PASSWORD_LENGTH})`, colorClass: 'text-red-600 dark:text-red-400' };
+  }
+  let score = 0;
+  if (pw.length >= 12) score++;
+  if (/[a-z]/.test(pw) && /[A-Z]/.test(pw)) score++;
+  if (/\d/.test(pw)) score++;
+  if (/[^A-Za-z0-9]/.test(pw)) score++;
+  if (score >= 3) return { label: 'Strong', colorClass: 'text-emerald-600 dark:text-emerald-400' };
+  if (score >= 2) return { label: 'Good', colorClass: 'text-amber-600 dark:text-amber-400' };
+  return { label: 'Fair — consider 12+ chars', colorClass: 'text-amber-600 dark:text-amber-400' };
+}
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -30,6 +49,7 @@ function formatBytes(bytes: number): string {
 export const SettingsView: React.FC = () => {
   const {
     settings,
+    vaultStatus,
     modelStatus,
     storageStats,
     blockedDomains,
@@ -44,6 +64,14 @@ export const SettingsView: React.FC = () => {
     switchEmbeddingModel,
     importHistory,
     exportData,
+    exportEncryptedBackup,
+    previewEncryptedBackup,
+    restoreEncryptedBackup,
+    restorePlaintextBackup,
+    enableVault,
+    lockVault,
+    changeVaultPassword,
+    disableVault,
     clearAllData,
     refreshStatsAndModel,
   } = useRewindStore();
@@ -56,10 +84,28 @@ export const SettingsView: React.FC = () => {
   const [exportIncludeEmbeddings, setExportIncludeEmbeddings] = useState(false);
   const [exportIncludeChats, setExportIncludeChats] = useState(true);
   const [backupPreview, setBackupPreview] = useState<BackupPreviewSummary | null>(null);
+  const [pendingRawBackupText, setPendingRawBackupText] = useState<string | null>(null);
+  const [pendingBackupIsEncrypted, setPendingBackupIsEncrypted] = useState(false);
+  const [restorePassphraseInput, setRestorePassphraseInput] = useState('');
+  const [showEncryptedExportPrompt, setShowEncryptedExportPrompt] = useState(false);
+  const [exportPassphrase, setExportPassphrase] = useState('');
   const [isRestoring, setIsRestoring] = useState(false);
   const [restoreProgress, setRestoreProgress] = useState<string | null>(null);
-  const restoreAbortRef = useRef<AbortController | null>(null);
   const backupFileRef = useRef<HTMLInputElement>(null);
+
+  // Vault UI state
+  const [vaultPwInput, setVaultPwInput] = useState('');
+  const [vaultPwConfirm, setVaultPwConfirm] = useState('');
+  const [vaultIncludeRecovery, setVaultIncludeRecovery] = useState(true);
+  const [revealedRecoveryKey, setRevealedRecoveryKey] = useState<string | null>(null);
+  const [copiedRecovery, setCopiedRecovery] = useState(false);
+  const [vaultBusy, setVaultBusy] = useState(false);
+  const [showChangeVaultPw, setShowChangeVaultPw] = useState(false);
+  const [oldVaultPw, setOldVaultPw] = useState('');
+  const [newVaultPw, setNewVaultPw] = useState('');
+  const [confirmNewVaultPw, setConfirmNewVaultPw] = useState('');
+  const [showDisableVault, setShowDisableVault] = useState(false);
+  const [disableVaultPw, setDisableVaultPw] = useState('');
 
   useEffect(() => {
     void refreshStatsAndModel();
@@ -116,45 +162,165 @@ export const SettingsView: React.FC = () => {
     setStatusNote('Exported portable backup JSON (API keys excluded).');
   };
 
+  const handleExportEncrypted = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (exportPassphrase.length < MIN_VAULT_PASSWORD_LENGTH) {
+      setStatusNote(`Backup passphrase must be at least ${MIN_VAULT_PASSWORD_LENGTH} characters.`);
+      return;
+    }
+    try {
+      const envelope = await exportEncryptedBackup(exportPassphrase, {
+        includeEmbeddings: exportIncludeEmbeddings,
+        includeConversations: exportIncludeChats,
+      });
+      const blob = new Blob([JSON.stringify(envelope, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `rewind-encrypted-${new Date().toISOString().slice(0, 10)}.rwvault`;
+      a.click();
+      URL.revokeObjectURL(url);
+      setExportPassphrase('');
+      setShowEncryptedExportPrompt(false);
+      setStatusNote('Exported AES-GCM-256 encrypted .rwvault backup (API keys excluded).');
+    } catch (err) {
+      setStatusNote(err instanceof Error ? err.message : 'Encrypted export failed.');
+    }
+  };
+
   const handleBackupFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (file.size > 50 * 1024 * 1024) {
-      setStatusNote('Backup file exceeds 50 MB limit.');
+    if (file.size > 70 * 1024 * 1024) {
+      setStatusNote('Backup file exceeds 70 MB limit.');
       return;
     }
     const text = await file.text();
+    setPendingRawBackupText(text);
+    setRestorePassphraseInput('');
+    if (backupFileRef.current) backupFileRef.current.value = '';
+
+    try {
+      const parsedHead = JSON.parse(text) as { format?: string };
+      if (parsedHead?.format === 'rewind-encrypted-backup') {
+        setPendingBackupIsEncrypted(true);
+        setBackupPreview(null);
+        return;
+      }
+    } catch {
+      // Fall through to plaintext preview error message
+    }
+    setPendingBackupIsEncrypted(false);
     const preview = parseAndPreviewBackup(text);
     setBackupPreview(preview);
-    if (backupFileRef.current) backupFileRef.current.value = '';
   };
 
-  const handleRunRestore = async (mode: 'merge' | 'skip_existing') => {
-    if (!backupPreview?.valid || !backupPreview.payload) return;
-    const ctrl = new AbortController();
-    restoreAbortRef.current = ctrl;
+  const handleDecryptPreview = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pendingRawBackupText || !restorePassphraseInput) return;
+    try {
+      const preview = await previewEncryptedBackup(pendingRawBackupText, restorePassphraseInput);
+      setBackupPreview(preview);
+    } catch (err) {
+      setStatusNote(err instanceof Error ? err.message : 'Failed to decrypt backup.');
+    }
+  };
+
+  const handleRunRestore = async () => {
+    if (!backupPreview?.valid || !pendingRawBackupText) return;
     setIsRestoring(true);
     setRestoreProgress('Validating & restoring memories…');
     try {
-      const res = await restorePortableBackup(getDb(), backupPreview.payload, {
-        mode,
-        includeConversations: backupPreview.includesConversations,
-        signal: ctrl.signal,
-        onProgress: (pct, msg) => setRestoreProgress(`${pct}% — ${msg}`),
-      });
-      await sendRuntimeMessage({ type: 'TRIGGER_QUEUE_PROCESSING' }).catch(() => undefined);
-      await refreshStatsAndModel();
+      const res = pendingBackupIsEncrypted
+        ? await restoreEncryptedBackup(
+            pendingRawBackupText,
+            restorePassphraseInput,
+            backupPreview.includesConversations,
+          )
+        : await restorePlaintextBackup(
+            pendingRawBackupText,
+            backupPreview.includesConversations,
+          );
       setBackupPreview(null);
+      setPendingRawBackupText(null);
+      setPendingBackupIsEncrypted(false);
+      setRestorePassphraseInput('');
       setRestoreProgress(null);
       setStatusNote(
-        res.cancelled
-          ? `Restore cancelled after ${res.restoredDocuments} page(s).`
-          : `Restored ${res.restoredDocuments} page(s), ${res.restoredCollections} collection(s), ${res.queuedReindexJobs} queued for semantic re-indexing (${res.skippedExisting} preserved).`,
+        `Restored ${res.restoredDocuments} page(s), ${res.restoredCollections} collection(s), ${res.queuedReindexJobs} queued for semantic re-indexing (${res.skippedExisting} preserved).`,
       );
     } catch (err) {
       setStatusNote(err instanceof Error ? err.message : 'Backup restore failed.');
     } finally {
       setIsRestoring(false);
+    }
+  };
+
+  const handleEnableVault = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (vaultPwInput.length < MIN_VAULT_PASSWORD_LENGTH) {
+      setStatusNote(`Vault password must be at least ${MIN_VAULT_PASSWORD_LENGTH} characters.`);
+      return;
+    }
+    if (vaultPwInput !== vaultPwConfirm) {
+      setStatusNote('Vault passwords do not match.');
+      return;
+    }
+    setVaultBusy(true);
+    try {
+      const res = await enableVault(vaultPwInput, vaultIncludeRecovery);
+      setVaultPwInput('');
+      setVaultPwConfirm('');
+      if (res.recoveryKey) {
+        setRevealedRecoveryKey(res.recoveryKey);
+        setCopiedRecovery(false);
+      }
+      setStatusNote('Encrypted Memory Vault enabled and all stored records migrated.');
+    } catch (err) {
+      setStatusNote(err instanceof Error ? err.message : 'Failed to enable Encrypted Vault.');
+    } finally {
+      setVaultBusy(false);
+    }
+  };
+
+  const handleChangeVaultPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (newVaultPw.length < MIN_VAULT_PASSWORD_LENGTH) {
+      setStatusNote(`New vault password must be at least ${MIN_VAULT_PASSWORD_LENGTH} characters.`);
+      return;
+    }
+    if (newVaultPw !== confirmNewVaultPw) {
+      setStatusNote('New vault passwords do not match.');
+      return;
+    }
+    setVaultBusy(true);
+    try {
+      await changeVaultPassword(oldVaultPw, newVaultPw);
+      setOldVaultPw('');
+      setNewVaultPw('');
+      setConfirmNewVaultPw('');
+      setShowChangeVaultPw(false);
+      setStatusNote('Vault password updated cleanly.');
+    } catch (err) {
+      setStatusNote(err instanceof Error ? err.message : 'Password change failed.');
+    } finally {
+      setVaultBusy(false);
+    }
+  };
+
+  const handleDisableVault = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!disableVaultPw) return;
+    setVaultBusy(true);
+    try {
+      await disableVault(disableVaultPw);
+      setDisableVaultPw('');
+      setShowDisableVault(false);
+      setStatusNote('Encrypted Vault disabled; records decrypted to standard local storage.');
+    } catch (err) {
+      setStatusNote(err instanceof Error ? err.message : 'Failed to disable vault.');
+    } finally {
+      setVaultBusy(false);
     }
   };
 
@@ -180,6 +346,232 @@ export const SettingsView: React.FC = () => {
           {statusNote}
         </div>
       )}
+
+      {/* Security & Encrypted Vault */}
+      <section className="rounded-lg border border-[var(--rw-border)] bg-[var(--rw-surface)] p-3 space-y-2.5">
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5">
+            {vaultStatus?.state === 'unlocked' ? (
+              <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+            ) : (
+              <Lock className="w-4 h-4 text-[var(--rw-text-muted)]" />
+            )}
+            <h2 className="text-sm font-semibold">Encrypted Memory Vault</h2>
+          </div>
+          <span className="px-2 py-0.5 rounded-full bg-[var(--rw-surface-muted)] text-[10px] font-medium">
+            {vaultStatus?.state === 'unlocked' ? 'AES-GCM-256 Active' : 'Optional'}
+          </span>
+        </div>
+
+        <p className="text-[11px] text-[var(--rw-text-muted)] leading-relaxed">
+          Encrypts saved URLs, titles, page text, embeddings, conversations, and keyword indexes in
+          IndexedDB with AES-GCM-256 (PBKDF2-SHA256). Unlocked keys stay only in memory and clear on
+          lock or browser restart. Record counts remain observable on disk.
+        </p>
+
+        {revealedRecoveryKey && (
+          <div className="p-2.5 rounded border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 space-y-2">
+            <p className="text-[11px] font-semibold text-amber-900 dark:text-amber-200">
+              Save Your One-Time Recovery Key
+            </p>
+            <p className="text-[10px] text-amber-800 dark:text-amber-300 leading-relaxed">
+              This key is shown once and is never stored in plaintext. Save it offline to recover access if you forget your password.
+            </p>
+            <code className="block p-2 rounded bg-[var(--rw-bg)] border border-[var(--rw-border)] font-mono text-[10px] break-all select-all">
+              {revealedRecoveryKey}
+            </code>
+            <div className="flex gap-1.5">
+              <button
+                type="button"
+                onClick={async () => {
+                  await navigator.clipboard?.writeText(revealedRecoveryKey);
+                  setCopiedRecovery(true);
+                }}
+                className="flex-1 py-1 px-2 rounded border border-[var(--rw-border)] bg-[var(--rw-surface)] inline-flex items-center justify-center gap-1 cursor-pointer"
+              >
+                {copiedRecovery ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                <span>{copiedRecovery ? 'Copied' : 'Copy Key'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setRevealedRecoveryKey(null)}
+                className="px-2.5 py-1 rounded bg-[var(--rw-accent)] text-[var(--rw-accent-fg)] font-medium cursor-pointer"
+              >
+                I Saved It
+              </button>
+            </div>
+          </div>
+        )}
+
+        {vaultStatus?.state !== 'unlocked' ? (
+          <form onSubmit={(e) => void handleEnableVault(e)} className="space-y-2">
+            <div className="space-y-1">
+              <input
+                type="password"
+                value={vaultPwInput}
+                onChange={(e) => setVaultPwInput(e.target.value)}
+                placeholder={`New vault password (min ${MIN_VAULT_PASSWORD_LENGTH} chars)`}
+                aria-label="New vault password"
+                className="w-full px-2.5 py-1.5 rounded border border-[var(--rw-border)] bg-[var(--rw-bg)]"
+              />
+              {vaultPwInput && (
+                <p className={`text-[10px] ${evaluatePasswordStrength(vaultPwInput).colorClass}`}>
+                  Strength: {evaluatePasswordStrength(vaultPwInput).label}
+                </p>
+              )}
+            </div>
+            <input
+              type="password"
+              value={vaultPwConfirm}
+              onChange={(e) => setVaultPwConfirm(e.target.value)}
+              placeholder="Confirm vault password"
+              aria-label="Confirm vault password"
+              className="w-full px-2.5 py-1.5 rounded border border-[var(--rw-border)] bg-[var(--rw-bg)]"
+            />
+            <label className="flex items-center gap-2 cursor-pointer text-[11px]">
+              <input
+                type="checkbox"
+                checked={vaultIncludeRecovery}
+                onChange={(e) => setVaultIncludeRecovery(e.target.checked)}
+              />
+              <span>Generate one-time 256-bit recovery key (recommended)</span>
+            </label>
+            <button
+              type="submit"
+              disabled={vaultBusy || vaultPwInput.length < MIN_VAULT_PASSWORD_LENGTH}
+              className="w-full py-2 rounded bg-[var(--rw-accent)] text-[var(--rw-accent-fg)] font-medium disabled:opacity-50 cursor-pointer"
+            >
+              {vaultBusy ? 'Encrypting Memories…' : 'Enable Encrypted Vault'}
+            </button>
+          </form>
+        ) : (
+          <div className="space-y-2.5">
+            <div className="grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={() => void lockVault()}
+                className="py-1.5 px-2 rounded bg-[var(--rw-accent)] text-[var(--rw-accent-fg)] font-medium inline-flex items-center justify-center gap-1 cursor-pointer"
+              >
+                <Lock className="w-3.5 h-3.5" />
+                <span>Lock Vault Now</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowChangeVaultPw((v) => !v)}
+                className="py-1.5 px-2 rounded border border-[var(--rw-border)] hover:bg-[var(--rw-surface-muted)] inline-flex items-center justify-center gap-1 cursor-pointer"
+              >
+                <KeyRound className="w-3.5 h-3.5" />
+                <span>Change Password</span>
+              </button>
+            </div>
+
+            <label className="block space-y-1">
+              <span className="text-[11px] text-[var(--rw-text-muted)]">Auto-lock inactivity timeout</span>
+              <select
+                value={settings.vaultAutoLockMinutes ?? 15}
+                onChange={(e) =>
+                  void updateSettings({ vaultAutoLockMinutes: Number(e.target.value) })
+                }
+                className="w-full px-2 py-1.5 rounded border border-[var(--rw-border)] bg-[var(--rw-bg)]"
+              >
+                <option value={5}>5 minutes</option>
+                <option value={15}>15 minutes</option>
+                <option value={30}>30 minutes</option>
+                <option value={60}>60 minutes</option>
+                <option value={0}>Browser restart / service worker sleep only</option>
+              </select>
+            </label>
+
+            {showChangeVaultPw && (
+              <form
+                onSubmit={(e) => void handleChangeVaultPassword(e)}
+                className="p-2.5 rounded border border-[var(--rw-border)] bg-[var(--rw-bg)] space-y-2"
+              >
+                <input
+                  type="password"
+                  value={oldVaultPw}
+                  onChange={(e) => setOldVaultPw(e.target.value)}
+                  placeholder="Current vault password"
+                  className="w-full px-2 py-1.5 rounded border border-[var(--rw-border)] bg-[var(--rw-surface)]"
+                />
+                <input
+                  type="password"
+                  value={newVaultPw}
+                  onChange={(e) => setNewVaultPw(e.target.value)}
+                  placeholder={`New password (min ${MIN_VAULT_PASSWORD_LENGTH} chars)`}
+                  className="w-full px-2 py-1.5 rounded border border-[var(--rw-border)] bg-[var(--rw-surface)]"
+                />
+                <input
+                  type="password"
+                  value={confirmNewVaultPw}
+                  onChange={(e) => setConfirmNewVaultPw(e.target.value)}
+                  placeholder="Confirm new password"
+                  className="w-full px-2 py-1.5 rounded border border-[var(--rw-border)] bg-[var(--rw-surface)]"
+                />
+                <div className="flex gap-1.5">
+                  <button
+                    type="submit"
+                    disabled={vaultBusy}
+                    className="flex-1 py-1.5 rounded bg-[var(--rw-accent)] text-[var(--rw-accent-fg)] font-medium cursor-pointer"
+                  >
+                    Update Password
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowChangeVaultPw(false)}
+                    className="px-2.5 py-1.5 rounded border border-[var(--rw-border)] cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            )}
+
+            {!showDisableVault ? (
+              <button
+                type="button"
+                onClick={() => setShowDisableVault(true)}
+                className="inline-flex items-center gap-1 text-[11px] text-[var(--rw-text-muted)] hover:text-red-600 cursor-pointer"
+              >
+                <Unlock className="w-3 h-3" />
+                <span>Disable Vault Encryption…</span>
+              </button>
+            ) : (
+              <form
+                onSubmit={(e) => void handleDisableVault(e)}
+                className="p-2.5 rounded border border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/30 space-y-2"
+              >
+                <p className="text-[11px] text-red-800 dark:text-red-300">
+                  Disabling decrypts stored records back to standard local storage. Enter your password to confirm:
+                </p>
+                <input
+                  type="password"
+                  value={disableVaultPw}
+                  onChange={(e) => setDisableVaultPw(e.target.value)}
+                  placeholder="Confirm current password"
+                  className="w-full px-2 py-1.5 rounded border border-[var(--rw-border)] bg-[var(--rw-bg)]"
+                />
+                <div className="flex gap-1.5">
+                  <button
+                    type="submit"
+                    disabled={vaultBusy || !disableVaultPw}
+                    className="flex-1 py-1.5 rounded bg-red-600 text-white font-medium cursor-pointer"
+                  >
+                    Disable & Decrypt
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowDisableVault(false)}
+                    className="px-2.5 py-1.5 rounded border border-[var(--rw-border)] cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </form>
+            )}
+          </div>
+        )}
+      </section>
 
       {/* Recording Controls */}
       <section className="rounded-lg border border-[var(--rw-border)] bg-[var(--rw-surface)] p-3 space-y-3">
@@ -537,35 +929,117 @@ export const SettingsView: React.FC = () => {
           </label>
         </div>
 
-        <div className="grid grid-cols-3 gap-1.5">
+        <div className="grid grid-cols-2 gap-1.5">
           <button
             type="button"
             onClick={() => void handleImportHistory()}
             className="flex items-center justify-center gap-1 py-2 px-1.5 rounded border border-[var(--rw-border)] hover:bg-[var(--rw-surface-muted)] cursor-pointer text-[11px]"
           >
             <History className="w-3.5 h-3.5 shrink-0" />
-            <span>History</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => void handleExport()}
-            className="flex items-center justify-center gap-1 py-2 px-1.5 rounded border border-[var(--rw-border)] hover:bg-[var(--rw-surface-muted)] cursor-pointer text-[11px]"
-          >
-            <Download className="w-3.5 h-3.5 shrink-0" />
-            <span>Export</span>
+            <span>Import History</span>
           </button>
           <label className="flex items-center justify-center gap-1 py-2 px-1.5 rounded border border-[var(--rw-border)] hover:bg-[var(--rw-surface-muted)] cursor-pointer text-[11px]">
             <Upload className="w-3.5 h-3.5 shrink-0" />
-            <span>Restore</span>
+            <span>Restore Backup</span>
             <input
               ref={backupFileRef}
               type="file"
-              accept="application/json,.json"
+              accept=".rwvault,application/json,.json"
               onChange={(e) => void handleBackupFileSelected(e)}
               className="hidden"
             />
           </label>
+          <button
+            type="button"
+            onClick={() => setShowEncryptedExportPrompt((v) => !v)}
+            className="flex items-center justify-center gap-1 py-2 px-1.5 rounded bg-[var(--rw-accent)] text-[var(--rw-accent-fg)] font-medium cursor-pointer text-[11px]"
+          >
+            <Lock className="w-3.5 h-3.5 shrink-0" />
+            <span>Export Encrypted</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleExport()}
+            title="Plaintext JSON contains sensitive unencrypted browsing history"
+            className="flex items-center justify-center gap-1 py-2 px-1.5 rounded border border-[var(--rw-border)] hover:bg-[var(--rw-surface-muted)] cursor-pointer text-[11px]"
+          >
+            <Download className="w-3.5 h-3.5 shrink-0" />
+            <span>Export JSON</span>
+          </button>
         </div>
+
+        {showEncryptedExportPrompt && (
+          <form
+            onSubmit={(e) => void handleExportEncrypted(e)}
+            className="p-2.5 rounded border border-[var(--rw-border)] bg-[var(--rw-bg)] space-y-2 text-[11px]"
+          >
+            <p className="text-[var(--rw-text-muted)]">
+              Choose an export passphrase (independent from your vault password; min{' '}
+              {MIN_VAULT_PASSWORD_LENGTH} characters).
+            </p>
+            <input
+              type="password"
+              value={exportPassphrase}
+              onChange={(e) => setExportPassphrase(e.target.value)}
+              placeholder="Backup encryption passphrase"
+              className="w-full px-2 py-1.5 rounded border border-[var(--rw-border)] bg-[var(--rw-surface)]"
+            />
+            <div className="flex gap-1.5">
+              <button
+                type="submit"
+                disabled={exportPassphrase.length < MIN_VAULT_PASSWORD_LENGTH}
+                className="flex-1 py-1.5 rounded bg-[var(--rw-accent)] text-[var(--rw-accent-fg)] font-medium disabled:opacity-50 cursor-pointer"
+              >
+                Download .rwvault
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowEncryptedExportPrompt(false)}
+                className="px-2.5 py-1.5 rounded border border-[var(--rw-border)] cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          </form>
+        )}
+
+        {pendingBackupIsEncrypted && !backupPreview && (
+          <form
+            onSubmit={(e) => void handleDecryptPreview(e)}
+            className="p-2.5 rounded border border-[var(--rw-border)] bg-[var(--rw-bg)] space-y-2 text-[11px]"
+          >
+            <p className="font-medium">Encrypted Backup (.rwvault)</p>
+            <p className="text-[var(--rw-text-muted)]">
+              Enter the backup passphrase to verify integrity and preview contents before restoring.
+            </p>
+            <input
+              type="password"
+              value={restorePassphraseInput}
+              onChange={(e) => setRestorePassphraseInput(e.target.value)}
+              placeholder="Backup passphrase"
+              className="w-full px-2 py-1.5 rounded border border-[var(--rw-border)] bg-[var(--rw-surface)]"
+            />
+            <div className="flex gap-1.5">
+              <button
+                type="submit"
+                disabled={!restorePassphraseInput}
+                className="flex-1 py-1.5 rounded bg-[var(--rw-accent)] text-[var(--rw-accent-fg)] font-medium disabled:opacity-50 cursor-pointer"
+              >
+                Decrypt & Preview
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setPendingRawBackupText(null);
+                  setPendingBackupIsEncrypted(false);
+                }}
+                className="px-2.5 py-1.5 rounded border border-[var(--rw-border)] cursor-pointer"
+              >
+                Cancel
+              </button>
+            </div>
+          </form>
+        )}
 
         {backupPreview && (
           <div className="p-2.5 rounded border border-[var(--rw-border)] bg-[var(--rw-bg)] space-y-2 text-[11px]">
@@ -577,7 +1051,11 @@ export const SettingsView: React.FC = () => {
                 ))}
                 <button
                   type="button"
-                  onClick={() => setBackupPreview(null)}
+                  onClick={() => {
+                    setBackupPreview(null);
+                    setPendingRawBackupText(null);
+                    setPendingBackupIsEncrypted(false);
+                  }}
                   className="underline cursor-pointer text-[var(--rw-text-muted)]"
                 >
                   Dismiss
@@ -602,7 +1080,7 @@ export const SettingsView: React.FC = () => {
                   <button
                     type="button"
                     disabled={isRestoring}
-                    onClick={() => void handleRunRestore('merge')}
+                    onClick={() => void handleRunRestore()}
                     className="flex-1 py-1.5 px-2 rounded bg-[var(--rw-accent)] text-[var(--rw-accent-fg)] font-medium disabled:opacity-50 cursor-pointer"
                   >
                     Merge Missing
@@ -610,20 +1088,15 @@ export const SettingsView: React.FC = () => {
                   <button
                     type="button"
                     disabled={isRestoring}
-                    onClick={() => setBackupPreview(null)}
+                    onClick={() => {
+                      setBackupPreview(null);
+                      setPendingRawBackupText(null);
+                      setPendingBackupIsEncrypted(false);
+                    }}
                     className="px-2 py-1.5 rounded border border-[var(--rw-border)] cursor-pointer"
                   >
                     Cancel
                   </button>
-                  {isRestoring && (
-                    <button
-                      type="button"
-                      onClick={() => restoreAbortRef.current?.abort()}
-                      className="px-2 py-1.5 rounded border border-red-400 text-red-600 cursor-pointer"
-                    >
-                      Abort
-                    </button>
-                  )}
                 </div>
               </>
             )}

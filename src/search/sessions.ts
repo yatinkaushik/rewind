@@ -1,5 +1,6 @@
 import { MULTILINGUAL_EMBEDDING_MODEL } from '@/ai/constants';
 import type { RewindDatabase } from '@/db/schema';
+import { VaultLockedError, type VaultManager } from '@/db/vault-manager';
 import type { DocumentRecord } from '@/types/domain';
 import { tokenizeText } from './tokenizer';
 import { cosineSimilarityNormalized } from './vector';
@@ -74,20 +75,40 @@ function buildTopicSummary(docs: DocumentRecord[]): string {
  */
 export async function reconstructBrowsingSessions(
   db: RewindDatabase,
-  options: { query?: string; limit?: number; maxVisits?: number; now?: number } = {},
+  options: { query?: string; limit?: number; maxVisits?: number; now?: number; vault?: VaultManager } = {},
 ): Promise<BrowsingSession[]> {
+  const vault = options.vault;
+  if (vault) {
+    await vault.ensureSynced();
+    vault.assertReadable();
+  }
   const maxVisits = options.maxVisits ?? 600;
   const limit = Math.max(1, Math.min(100, options.limit ?? 30));
   const now = options.now ?? Date.now();
 
-  const recentVisits = await db.visits.orderBy('visitedAt').reverse().limit(maxVisits).toArray();
-  if (recentVisits.length === 0) return [];
+  const rawVisits = vault?.isConfigured()
+    ? await db.visits.toArray()
+    : await db.visits.orderBy('visitedAt').reverse().limit(maxVisits).toArray();
+  if (rawVisits.length === 0) return [];
+
+  if (rawVisits.some((v) => Boolean(v.enc)) && !vault) {
+    throw new VaultLockedError();
+  }
+  const decodedVisits = vault
+    ? await Promise.all(rawVisits.map((v) => vault.decodeVisit(v)))
+    : rawVisits;
+  decodedVisits.sort((a, b) => b.visitedAt - a.visitedAt);
+  const recentVisits = decodedVisits.slice(0, maxVisits);
 
   const uniqueDocIds = Array.from(new Set(recentVisits.map((v) => v.documentId)));
-  const docsArr = await db.documents.bulkGet(uniqueDocIds);
+  const rawDocsArr = (await db.documents.bulkGet(uniqueDocIds)).filter(Boolean) as DocumentRecord[];
+  if (rawDocsArr.some((d) => Boolean(d.enc)) && !vault) {
+    throw new VaultLockedError();
+  }
+  const docsArr = vault ? await vault.decodeDocuments(rawDocsArr) : rawDocsArr;
   const docsById = new Map<string, DocumentRecord>();
   for (const d of docsArr) {
-    if (d) docsById.set(d.id, d);
+    docsById.set(d.id, d);
   }
 
   // Filter out visits whose documents were deleted, then sort ascending chronologically
@@ -99,7 +120,10 @@ export async function reconstructBrowsingSessions(
 
   // Load first embedding vector per doc (same-model comparison only) for bridge continuity
   const embByDoc = new Map<string, { model: string; vec: Float32Array }>();
-  const embs = await db.embeddings.where('documentId').anyOf(uniqueDocIds).toArray();
+  const rawEmbs = await db.embeddings.where('documentId').anyOf(uniqueDocIds).toArray();
+  const embs = vault
+    ? await Promise.all(rawEmbs.map((e) => vault.decodeEmbedding(e)))
+    : rawEmbs;
   for (const e of embs) {
     if (!embByDoc.has(e.documentId) && e.vector.byteLength > 0) {
       embByDoc.set(e.documentId, { model: e.model, vec: new Float32Array(e.vector) });

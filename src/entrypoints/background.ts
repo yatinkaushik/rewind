@@ -6,6 +6,12 @@ import {
 import { synthesizeExtractiveAnswer } from '@/ai/extractive-qa';
 import { generateGeminiGroundedAnswer } from '@/ai/gemini-adapter';
 import { buildOmniboxSuggestions, resolveOmniboxTargetUrl } from '@/search/omnibox';
+import { parseAndPreviewBackup, restorePortableBackup } from '@/db/backup';
+import {
+  decryptAndPreviewEncryptedBackup,
+  exportEncryptedBackup,
+  restoreEncryptedBackup,
+} from '@/db/encrypted-backup';
 import { DurableIndexingQueue } from '@/db/queue';
 import { RewindRepository } from '@/db/repository';
 import { getDb } from '@/db/schema';
@@ -65,6 +71,23 @@ export default defineBackground(() => {
   const db = getDb();
   const repo = new RewindRepository(db);
   const vectorCache = new VectorIndexCache();
+
+  function broadcastVaultStatus(): void {
+    chrome.runtime
+      .sendMessage({
+        type: 'VAULT_STATUS_BROADCAST',
+        status: repo.vault.getStatus(),
+      })
+      .catch(() => {
+        // UI pane may be closed
+      });
+  }
+
+  repo.vault.onLock(() => {
+    vectorCache.invalidate();
+    void setSessionGeminiKey(undefined);
+    broadcastVaultStatus();
+  });
 
   let modelStatus: ModelStatus = {
     state: 'idle',
@@ -175,11 +198,22 @@ export default defineBackground(() => {
   if (chrome.alarms) {
     chrome.alarms.onAlarm.addListener((alarm) => {
       if (alarm.name === 'rewind-queue-tick') {
-        void queue.processAvailableJobs(15);
+        void (async () => {
+          await repo.init();
+          repo.vault.checkInactivityLock();
+          if (!repo.vault.isLockedOrMigrating()) {
+            await queue.processAvailableJobs(15);
+          }
+        })();
       } else if (alarm.name === 'rewind-retention-tick') {
-        void repo.enforceRetentionAndBudget().then(({ deletedCount }) => {
-          if (deletedCount > 0) vectorCache.invalidate();
-        });
+        void (async () => {
+          await repo.init();
+          repo.vault.checkInactivityLock();
+          if (!repo.vault.isLockedOrMigrating()) {
+            const { deletedCount } = await repo.enforceRetentionAndBudget();
+            if (deletedCount > 0) vectorCache.invalidate();
+          }
+        })();
       }
     });
   }
@@ -210,7 +244,8 @@ export default defineBackground(() => {
         void (async () => {
           try {
             await repo.init();
-            const suggestions = await buildOmniboxSuggestions(db, text, 6);
+            repo.vault.checkInactivityLock();
+            const suggestions = await buildOmniboxSuggestions(db, text, 6, repo.vault);
             if (seq !== omniboxSeq) return;
             suggest(suggestions);
           } catch {
@@ -223,10 +258,12 @@ export default defineBackground(() => {
     chrome.omnibox.onInputEntered.addListener((text, disposition) => {
       void (async () => {
         await repo.init();
+        repo.vault.checkInactivityLock();
         const url = await resolveOmniboxTargetUrl(
           db,
           text,
           chrome.runtime.getURL('sidepanel.html'),
+          repo.vault,
         );
         if (disposition === 'currentTab') {
           await chrome.tabs.update({ url });
@@ -238,11 +275,13 @@ export default defineBackground(() => {
   }
 
   chrome.runtime.onMessage.addListener((raw, sender, sendResponse) => {
-    // Ignore offscreen-targeted messages handled by offscreen/main.ts
+    // Ignore offscreen-targeted or broadcast messages
     if (
       raw &&
       typeof raw === 'object' &&
-      (raw.type === 'OFFSCREEN_INIT_EMBEDDER' || raw.type === 'OFFSCREEN_EMBED_TEXTS')
+      (raw.type === 'OFFSCREEN_INIT_EMBEDDER' ||
+        raw.type === 'OFFSCREEN_EMBED_TEXTS' ||
+        raw.type === 'VAULT_STATUS_BROADCAST')
     ) {
       return false;
     }
@@ -261,10 +300,136 @@ export default defineBackground(() => {
     (async () => {
       try {
         await repo.init();
+        repo.vault.checkInactivityLock();
 
         switch (req.type) {
           case 'PING': {
             sendResponse({ ok: true, data: { pong: true } } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'GET_VAULT_STATUS': {
+            sendResponse({ ok: true, data: repo.vault.getStatus() } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'ENABLE_VAULT': {
+            const res = await repo.vault.enableVaultWithMigration(req.password, {
+              includeRecoveryKey: req.includeRecoveryKey ?? true,
+            });
+            vectorCache.invalidate();
+            broadcastVaultStatus();
+            sendResponse({ ok: true, data: res } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'UNLOCK_VAULT': {
+            const curState = repo.vault.getStatus().state;
+            const status =
+              curState === 'migrating_encrypt'
+                ? await repo.vault.resumeEncryptMigration(req.password)
+                : await repo.vault.unlock(req.password);
+            vectorCache.invalidate();
+            broadcastVaultStatus();
+            void queue.processAvailableJobs(10);
+            sendResponse({ ok: true, data: status } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'LOCK_VAULT': {
+            const status = repo.vault.lock('manual');
+            sendResponse({ ok: true, data: status } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'CHANGE_VAULT_PASSWORD': {
+            const status = await repo.vault.changePassword(req.oldPassword, req.newPassword);
+            broadcastVaultStatus();
+            sendResponse({ ok: true, data: status } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'DISABLE_VAULT': {
+            const status = await repo.vault.disableVaultAndDecrypt(req.password);
+            vectorCache.invalidate();
+            broadcastVaultStatus();
+            sendResponse({ ok: true, data: status } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'RECOVER_VAULT_WITH_KEY': {
+            const status = await repo.vault.recoverWithKeyAndResetPassword(
+              req.recoveryKey,
+              req.newPassword,
+            );
+            vectorCache.invalidate();
+            broadcastVaultStatus();
+            sendResponse({ ok: true, data: status } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'EXPORT_ENCRYPTED_BACKUP': {
+            const envelope = await exportEncryptedBackup(
+              db,
+              req.passphrase,
+              {
+                includeEmbeddings: Boolean(req.includeEmbeddings),
+                includeConversations: req.includeConversations ?? true,
+              },
+              repo.vault,
+            );
+            sendResponse({ ok: true, data: envelope } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'PREVIEW_ENCRYPTED_BACKUP': {
+            const preview = await decryptAndPreviewEncryptedBackup(req.rawJson, req.passphrase);
+            const { payload: _omitPayload, ...safeSummary } = preview;
+            sendResponse({ ok: true, data: safeSummary } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'RESTORE_ENCRYPTED_BACKUP': {
+            const { preview, result } = await restoreEncryptedBackup(
+              db,
+              req.rawJson,
+              req.passphrase,
+              {
+                mode: 'merge',
+                includeConversations: req.includeConversations ?? true,
+                vault: repo.vault,
+              },
+            );
+            if (!preview.valid || !result) {
+              sendResponse({
+                ok: false,
+                error: preview.errors[0] ?? 'Failed to restore encrypted backup.',
+              } satisfies RuntimeResponse);
+              return;
+            }
+            vectorCache.invalidate();
+            void queue.processAvailableJobs(20);
+            sendResponse({ ok: true, data: result } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'RESTORE_PLAINTEXT_BACKUP': {
+            const preview = parseAndPreviewBackup(req.rawJson);
+            if (!preview.valid || !preview.payload) {
+              sendResponse({
+                ok: false,
+                error: preview.errors[0] ?? 'Invalid backup JSON.',
+              } satisfies RuntimeResponse);
+              return;
+            }
+            const result = await restorePortableBackup(db, preview.payload, {
+              mode: 'merge',
+              includeConversations: req.includeConversations ?? true,
+              vault: repo.vault,
+            });
+            vectorCache.invalidate();
+            void queue.processAvailableJobs(20);
+            sendResponse({ ok: true, data: result } satisfies RuntimeResponse);
             return;
           }
 
@@ -352,12 +517,14 @@ export default defineBackground(() => {
 
           case 'GET_RECORDING_STATE': {
             const settings = await repo.getSettings();
+            const vaultLocked = repo.vault.isLockedOrMigrating();
             sendResponse({
               ok: true,
               data: {
                 onboardingCompleted: settings.onboardingCompleted,
                 recordingConsentGranted: settings.recordingConsentGranted,
-                recordingEnabled: settings.recordingEnabled,
+                recordingEnabled: settings.recordingEnabled && !vaultLocked,
+                vaultLocked,
               },
             } satisfies RuntimeResponse);
             return;
@@ -394,6 +561,7 @@ export default defineBackground(() => {
           }
 
           case 'SET_GEMINI_API_KEY': {
+            repo.vault.assertReadable();
             const key = req.apiKey.trim();
             if (!key) {
               await setSessionGeminiKey(undefined);
@@ -471,9 +639,13 @@ export default defineBackground(() => {
           }
 
           case 'CAPTURE_PAGE': {
-            // Never capture incognito tabs
+            // Never capture incognito tabs or while encrypted vault is locked/migrating
             if (sender.tab?.incognito) {
               sendResponse({ ok: true, data: { skipped: true, reason: 'incognito' } } satisfies RuntimeResponse);
+              return;
+            }
+            if (repo.vault.isLockedOrMigrating()) {
+              sendResponse({ ok: true, data: { skipped: true, reason: 'vault_locked' } } satisfies RuntimeResponse);
               return;
             }
 
@@ -525,6 +697,7 @@ export default defineBackground(() => {
           }
 
           case 'INDEX_PDF_DOCUMENT': {
+            repo.vault.assertReadable();
             const p = req.payload;
             if (p.sourceType === 'pdf_url') {
               const settings = await repo.getSettings();
@@ -571,6 +744,7 @@ export default defineBackground(() => {
               limit: req.limit ?? 20,
               vectorCache,
               modelId: settings.embeddingModel,
+              vault: repo.vault,
               embedQuery: async (query) => {
                 // Only attempt semantic query embedding if embeddings exist or model is ready
                 const embeddingCount = await db.embeddings.count();
@@ -705,6 +879,7 @@ export default defineBackground(() => {
               limit: 8,
               vectorCache,
               modelId: settings.embeddingModel,
+              vault: repo.vault,
               embedQuery: async (query) => {
                 const embeddingCount = await db.embeddings.count();
                 if (embeddingCount === 0 && modelStatus.state !== 'ready') return null;
@@ -720,9 +895,10 @@ export default defineBackground(() => {
             // Merge directly resolved follow-up cited docs (if not deleted) before hybrid candidates
             let candidateResults = searchRes.results;
             if (followUp.preferredDocumentIds.length > 0) {
-              const directDocs = (await db.documents.bulkGet(followUp.preferredDocumentIds)).filter(
+              const rawDirectDocs = (await db.documents.bulkGet(followUp.preferredDocumentIds)).filter(
                 (d): d is DocumentRecord => Boolean(d),
               );
+              const directDocs = await repo.vault.decodeDocuments(rawDirectDocs);
               const existingIds = new Set(candidateResults.map((r) => r.document.id));
               const pinned = directDocs
                 .filter((doc) => !existingIds.has(doc.id))
@@ -871,7 +1047,7 @@ export default defineBackground(() => {
           }
 
           case 'SYNC_AUTO_COLLECTIONS': {
-            const assigned = await syncAutoCollections(db);
+            const assigned = await syncAutoCollections(db, 80, repo.vault);
             const list = await repo.listCollections();
             sendResponse({ ok: true, data: { assigned, collections: list } } satisfies RuntimeResponse);
             return;
@@ -881,13 +1057,14 @@ export default defineBackground(() => {
             const sessions = await reconstructBrowsingSessions(db, {
               query: req.query,
               limit: req.limit,
+              vault: repo.vault,
             });
             sendResponse({ ok: true, data: sessions } satisfies RuntimeResponse);
             return;
           }
 
           case 'GET_RELATED_MEMORIES': {
-            const related = await getRelatedMemories(db, req.documentId, req.limit);
+            const related = await getRelatedMemories(db, req.documentId, req.limit, repo.vault);
             sendResponse({ ok: true, data: related } satisfies RuntimeResponse);
             return;
           }

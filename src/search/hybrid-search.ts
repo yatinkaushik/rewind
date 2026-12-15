@@ -1,5 +1,6 @@
 import { DEFAULT_EMBEDDING_MODEL, getEmbeddingModelSpec } from '@/ai/constants';
 import type { RewindDatabase } from '@/db/schema';
+import { VaultLockedError, type VaultManager } from '@/db/vault-manager';
 import { normalizeDomainRule } from '@/privacy/sensitive-rules';
 import type { DocumentRecord, SearchFilters } from '@/types/domain';
 import type { SearchResponsePayload } from '@/types/messages';
@@ -18,6 +19,7 @@ export interface HybridSearchOptions {
   vectorCache?: VectorIndexCache;
   modelId?: string;
   now?: number;
+  vault?: VaultManager;
 }
 
 function mergeFilters(parsed: SearchFilters, explicit?: SearchFilters): SearchFilters {
@@ -41,31 +43,53 @@ function matchesFilters(doc: DocumentRecord, filters: SearchFilters): boolean {
   return true;
 }
 
+async function decodeDocRows(
+  rows: Array<DocumentRecord | undefined>,
+  vault?: VaultManager,
+): Promise<DocumentRecord[]> {
+  const present = rows.filter(Boolean) as DocumentRecord[];
+  if (present.length === 0) return [];
+  if (present.some((d) => Boolean(d.enc))) {
+    if (!vault) throw new VaultLockedError();
+    return vault.decodeDocuments(present);
+  }
+  return present;
+}
+
 /**
  * Resolves candidate document IDs using IndexedDB indexes when filters are present,
- * avoiding loading full document bodies across all 10k-50k stored pages.
+ * or decoded in-memory filtering when vault encryption is enabled.
  */
 async function resolveCandidateDocIds(
   db: RewindDatabase,
   filters: SearchFilters,
+  vault?: VaultManager,
 ): Promise<Set<string>> {
   let candidates: DocumentRecord[];
 
   if (filters.collectionId) {
     const links = await db.collectionItems.where('collectionId').equals(filters.collectionId).toArray();
     const docs = await db.documents.bulkGet(links.map((l) => l.documentId));
-    candidates = docs.filter(Boolean) as DocumentRecord[];
+    candidates = await decodeDocRows(docs, vault);
+  } else if (vault?.isConfigured()) {
+    candidates = await decodeDocRows(await db.documents.toArray(), vault);
   } else if (filters.category) {
-    candidates = await db.documents.where('category').equals(filters.category).toArray();
+    candidates = await decodeDocRows(await db.documents.where('category').equals(filters.category).toArray(), vault);
   } else if (filters.domain) {
     const target = normalizeDomainRule(filters.domain);
-    candidates = await db.documents
-      .filter((d) => d.domain === target || d.domain.endsWith(`.${target}`))
-      .toArray();
+    candidates = await decodeDocRows(
+      await db.documents
+        .filter((d) => d.domain === target || d.domain.endsWith(`.${target}`))
+        .toArray(),
+      vault,
+    );
   } else if (filters.dateFrom !== undefined || filters.dateTo !== undefined) {
     const low = filters.dateFrom ?? 0;
     const high = filters.dateTo ?? Number.MAX_SAFE_INTEGER;
-    candidates = await db.documents.where('lastVisitedAt').between(low, high, true, true).toArray();
+    candidates = await decodeDocRows(
+      await db.documents.where('lastVisitedAt').between(low, high, true, true).toArray(),
+      vault,
+    );
   } else {
     candidates = [];
   }
@@ -86,6 +110,12 @@ export async function executeHybridSearch(
   rawQuery: string,
   options: HybridSearchOptions = {},
 ): Promise<SearchResponsePayload> {
+  const vault = options.vault;
+  if (vault) {
+    await vault.ensureSynced();
+    vault.assertReadable();
+  }
+
   const startMs = performance.now();
   const now = options.now ?? Date.now();
   const limit = Math.max(1, Math.min(100, options.limit ?? 20));
@@ -110,14 +140,17 @@ export async function executeHybridSearch(
     };
   }
 
-  const filterSet = hasFilters ? await resolveCandidateDocIds(db, filters) : undefined;
+  const filterSet = hasFilters ? await resolveCandidateDocIds(db, filters, vault) : undefined;
   const searchText = parsed.cleanedQuery.trim();
 
   // Filter-only query (no remaining content query terms)
   if (!searchText || (filterSet && filterSet.size === 0)) {
-    const matchedDocs = filterSet
-      ? ((await db.documents.bulkGet(Array.from(filterSet))).filter(Boolean) as DocumentRecord[])
-      : await db.documents.orderBy('lastVisitedAt').reverse().limit(limit).toArray();
+    const rawMatchedDocs = filterSet
+      ? await db.documents.bulkGet(Array.from(filterSet))
+      : vault?.isConfigured()
+        ? await db.documents.toArray()
+        : await db.documents.orderBy('lastVisitedAt').reverse().limit(limit).toArray();
+    const matchedDocs = await decodeDocRows(rawMatchedDocs, vault);
 
     matchedDocs.sort((a, b) => b.lastVisitedAt - a.lastVisitedAt);
     const sliced = matchedDocs.slice(0, limit);
@@ -140,7 +173,7 @@ export async function executeHybridSearch(
   }
 
   const [keywordHits, queryVector] = await Promise.all([
-    searchBm25(db, searchText, totalDocCount, { candidateDocIds: filterSet }),
+    searchBm25(db, searchText, totalDocCount, { candidateDocIds: filterSet, vault }),
     options.embedQuery ? options.embedQuery(searchText).catch(() => null) : Promise.resolve(null),
   ]);
 
@@ -155,6 +188,7 @@ export async function executeHybridSearch(
       cache: options.vectorCache,
       minScore: modelSpec.minSemanticScore,
       modelId: options.modelId,
+      vault,
     });
     usedSemantic = semanticHits.length > 0;
   }
@@ -169,9 +203,9 @@ export async function executeHybridSearch(
 
   const documentsById = new Map<string, DocumentRecord>();
   if (winningDocIds.length > 0) {
-    const fetchedDocs = await db.documents.bulkGet(winningDocIds);
+    const fetchedDocs = await decodeDocRows(await db.documents.bulkGet(winningDocIds), vault);
     for (const doc of fetchedDocs) {
-      if (doc) documentsById.set(doc.id, doc);
+      documentsById.set(doc.id, doc);
     }
   }
 
@@ -179,12 +213,16 @@ export async function executeHybridSearch(
   const chunkTextById = new Map<string, string>();
   const chunkPageById = new Map<string, number | undefined>();
   if (chunkIdsToLoad.length > 0) {
-    const chunks = await db.chunks.bulkGet(chunkIdsToLoad);
-    for (const c of chunks) {
-      if (c) {
-        chunkTextById.set(c.id, c.text);
-        if (c.pageNumber !== undefined) chunkPageById.set(c.id, c.pageNumber);
+    const rawChunks = await db.chunks.bulkGet(chunkIdsToLoad);
+    for (const rawC of rawChunks) {
+      if (!rawC) continue;
+      let c = rawC;
+      if (c.enc) {
+        if (!vault) throw new VaultLockedError();
+        c = await vault.decodeChunk(c);
       }
+      chunkTextById.set(c.id, c.text);
+      if (c.pageNumber !== undefined) chunkPageById.set(c.id, c.pageNumber);
     }
   }
 

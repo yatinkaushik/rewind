@@ -21,6 +21,7 @@ import type {
   VisitRecord,
 } from '@/types/domain';
 import { DEFAULT_SETTINGS, type RewindDatabase } from './schema';
+import { VaultLockedError, type VaultManager } from './vault-manager';
 
 export const BACKUP_FORMAT = 'rewind-backup';
 export const BACKUP_VERSION = 1;
@@ -154,26 +155,62 @@ function buildKeywordsForDoc(doc: DocumentRecord): KeywordIndexEntry[] {
 export async function createPortableBackup(
   db: RewindDatabase,
   options: ExportBackupOptions = { includeEmbeddings: false, includeConversations: true },
+  vault?: VaultManager,
 ): Promise<PortableBackupPayload> {
-  const [settingsRow, blockedDomains, documents, visits, collections, collectionItems, documentVersions] =
-    await Promise.all([
-      db.settings.get('singleton'),
-      db.blockedDomains.toArray(),
-      db.documents.toArray(),
-      db.visits.toArray(),
-      db.collections.toArray(),
-      db.collectionItems.toArray(),
-      db.documentVersions.toArray(),
-    ]);
+  if (vault) {
+    await vault.ensureSynced();
+    vault.assertReadable();
+  }
+  const [
+    rawSettingsRow,
+    rawBlockedDomains,
+    rawDocuments,
+    rawVisits,
+    rawCollections,
+    rawCollectionItems,
+    rawDocumentVersions,
+  ] = await Promise.all([
+    db.settings.get('singleton'),
+    db.blockedDomains.toArray(),
+    db.documents.toArray(),
+    db.visits.toArray(),
+    db.collections.toArray(),
+    db.collectionItems.toArray(),
+    db.documentVersions.toArray(),
+  ]);
+
+  if (!vault && rawDocuments.some((d) => Boolean(d.enc))) {
+    throw new VaultLockedError();
+  }
+
+  const settingsRow = rawSettingsRow
+    ? vault
+      ? await vault.decodeSettingsSensitive(rawSettingsRow)
+      : rawSettingsRow
+    : undefined;
+  const blockedDomains = vault
+    ? await Promise.all(rawBlockedDomains.map((b) => vault.decodeBlockedDomain(b)))
+    : rawBlockedDomains;
+  const documents = vault ? await vault.decodeDocuments(rawDocuments) : rawDocuments;
+  const visits = vault ? await Promise.all(rawVisits.map((v) => vault.decodeVisit(v))) : rawVisits;
+  const collections = vault
+    ? await Promise.all(rawCollections.map((c) => vault.decodeCollection(c)))
+    : rawCollections;
+  const collectionItems = vault
+    ? await Promise.all(rawCollectionItems.map((ci) => vault.decodeCollectionItem(ci)))
+    : rawCollectionItems;
+  const documentVersions = vault
+    ? await Promise.all(rawDocumentVersions.map((dv) => vault.decodeDocumentVersion(dv)))
+    : rawDocumentVersions;
 
   const settings = settingsRow ?? { ...DEFAULT_SETTINGS, updatedAt: Date.now() };
-  const { geminiApiKey: _redacted, ...safeSettings } = settings;
+  const { geminiApiKey: _redacted, enc: _dropSettingsEnc, ...safeSettings } = settings;
   const spec = getEmbeddingModelSpec(safeSettings.embeddingModel);
 
   const payload: PortableBackupPayload = {
     format: BACKUP_FORMAT,
     backupVersion: BACKUP_VERSION,
-    schemaVersion: 5,
+    schemaVersion: 6,
     exportedAt: new Date().toISOString(),
     includesEmbeddings: options.includeEmbeddings,
     includesConversations: options.includeConversations,
@@ -190,22 +227,29 @@ export async function createPortableBackup(
     blockedDomains,
     documents,
     visits,
-    collections: collections.map(({ centroidVector: _droppedBuf, ...rest }) => rest),
+    collections: collections.map(({ centroidVector: _droppedBuf, enc: _dropColEnc, ...rest }) => rest),
     collectionItems,
     documentVersions,
   };
 
   if (options.includeConversations) {
-    const [conversations, messages] = await Promise.all([
+    const [rawConversations, rawMessages] = await Promise.all([
       db.conversations.toArray(),
       db.messages.toArray(),
     ]);
-    payload.conversations = conversations;
-    payload.messages = messages;
+    payload.conversations = vault
+      ? await Promise.all(rawConversations.map((c) => vault.decodeConversation(c)))
+      : rawConversations;
+    payload.messages = vault
+      ? await Promise.all(rawMessages.map((m) => vault.decodeChatMessage(m)))
+      : rawMessages;
   }
 
   if (options.includeEmbeddings) {
-    const embs = await db.embeddings.toArray();
+    const rawEmbs = await db.embeddings.toArray();
+    const embs = vault
+      ? await Promise.all(rawEmbs.map((e) => vault.decodeEmbedding(e)))
+      : rawEmbs;
     payload.embeddings = embs.map((e) => ({
       chunkId: e.chunkId,
       documentId: e.documentId,
@@ -670,8 +714,14 @@ export async function restorePortableBackup(
     includeConversations?: boolean;
     signal?: AbortSignal;
     onProgress?: (pct: number, message: string) => void;
+    vault?: VaultManager;
   } = {},
 ): Promise<RestoreBackupResult> {
+  const vault = options.vault;
+  if (vault) {
+    await vault.ensureSynced();
+    vault.assertReadable();
+  }
   const mode = options.mode ?? 'merge';
   let restoredDocuments = 0;
   let skippedExisting = 0;
@@ -688,11 +738,19 @@ export async function restorePortableBackup(
     else embByDoc.set(e.documentId, [e]);
   }
 
-  const currentSettings = await db.settings.get('singleton');
+  const rawCurrentSettings = await db.settings.get('singleton');
+  const currentSettings = rawCurrentSettings
+    ? vault
+      ? await vault.decodeSettingsSensitive(rawCurrentSettings)
+      : rawCurrentSettings
+    : undefined;
   const activeModelId = currentSettings?.embeddingModel ?? DEFAULT_SETTINGS.embeddingModel;
 
   if (payload.blockedDomains.length > 0) {
-    await db.blockedDomains.bulkPut(payload.blockedDomains);
+    const storedBlocked = vault
+      ? await Promise.all(payload.blockedDomains.map((b) => vault.encodeBlockedDomain(b)))
+      : payload.blockedDomains;
+    await db.blockedDomains.bulkPut(storedBlocked);
   }
 
   const totalDocs = payload.documents.length;
@@ -711,7 +769,13 @@ export async function restorePortableBackup(
 
     const doc = payload.documents[i]!;
     const docId = doc.id || (await computeDocumentId(doc.url));
-    const existing = await db.documents.get(docId);
+    const existingRaw = await db.documents.get(docId);
+    if (existingRaw?.enc && !vault) throw new VaultLockedError();
+    const existing = existingRaw
+      ? vault
+        ? await vault.decodeDocument(existingRaw)
+        : existingRaw
+      : undefined;
 
     if (existing && (mode === 'skip_existing' || existing.source === 'captured')) {
       skippedExisting++;
@@ -758,6 +822,7 @@ export async function restorePortableBackup(
         documentId: docId,
         model: e.model,
         dimensions: vec.length,
+        vectorFormat: 'float32',
         vector: copy.buffer,
         createdAt: Date.now(),
       };
@@ -770,24 +835,33 @@ export async function restorePortableBackup(
 
     const kwEntries = buildKeywordsForDoc(normalizedDoc);
 
+    const [docStored, chunksStored, kwStored, embStored] = vault
+      ? await Promise.all([
+          vault.encodeDocument(normalizedDoc),
+          Promise.all(chunks.map((c) => vault.encodeChunk(c))),
+          Promise.all(kwEntries.map((k) => vault.encodeKeywordEntry(k))),
+          Promise.all(embRecords.map((e) => vault.encodeEmbedding(e))),
+        ])
+      : [normalizedDoc, chunks, kwEntries, embRecords];
+
     await db.transaction(
       'rw',
       [db.documents, db.chunks, db.embeddings, db.keywordIndex, db.indexingJobs],
       async () => {
-        await db.documents.put(normalizedDoc);
+        await db.documents.put(docStored);
         await db.chunks.where('documentId').equals(docId).delete();
         await db.embeddings.where('documentId').equals(docId).delete();
         await db.keywordIndex.where('documentId').equals(docId).delete();
 
-        if (chunks.length > 0) await db.chunks.bulkPut(chunks);
-        if (kwEntries.length > 0) await db.keywordIndex.bulkPut(kwEntries);
+        if (chunksStored.length > 0) await db.chunks.bulkPut(chunksStored);
+        if (kwStored.length > 0) await db.keywordIndex.bulkPut(kwStored);
 
-        if (embRecords.length > 0) {
-          await db.embeddings.bulkPut(embRecords);
-          restoredEmbeddings += embRecords.length;
+        if (embStored.length > 0) {
+          await db.embeddings.bulkPut(embStored);
+          restoredEmbeddings += embStored.length;
         }
 
-        if (chunks.length > 0 && embRecords.length < chunks.length) {
+        if (chunksStored.length > 0 && embStored.length < chunksStored.length) {
           const now = Date.now();
           await db.indexingJobs.put({
             id: `restore_${docId}_${contentHash.slice(0, 8)}`,
@@ -807,36 +881,56 @@ export async function restorePortableBackup(
 
     restoredDocuments++;
     if (i % 10 === 0 || i === totalDocs - 1) {
-      options.onProgress?.(Math.round(((i + 1) / Math.max(1, totalDocs)) * 100), `Restored ${i + 1}/${totalDocs} pages`);
+      options.onProgress?.(
+        Math.round(((i + 1) / Math.max(1, totalDocs)) * 100),
+        `Restored ${i + 1}/${totalDocs} pages`,
+      );
     }
   }
 
   if (payload.visits.length > 0) {
-    await db.visits.bulkAdd(payload.visits.map(({ id: _dropId, ...rest }) => rest));
-    restoredVisits = payload.visits.length;
+    const cleanVisits = payload.visits.map(({ id: _dropId, ...rest }) => rest);
+    const storedVisits = vault
+      ? await Promise.all(cleanVisits.map((v) => vault.encodeVisit(v)))
+      : cleanVisits;
+    await db.visits.bulkAdd(storedVisits);
+    restoredVisits = storedVisits.length;
   }
 
   if (payload.collections.length > 0) {
     for (const c of payload.collections) {
       const existingCol = await db.collections.get(c.id);
       if (!existingCol) {
-        await db.collections.put(c);
+        const storedCol = vault ? await vault.encodeCollection(c) : c;
+        await db.collections.put(storedCol);
         restoredCollections++;
       }
     }
     if (payload.collectionItems.length > 0) {
-      await db.collectionItems.bulkPut(payload.collectionItems);
+      const storedItems = vault
+        ? await Promise.all(payload.collectionItems.map((ci) => vault.encodeCollectionItem(ci)))
+        : payload.collectionItems;
+      await db.collectionItems.bulkPut(storedItems);
     }
   }
 
   if (payload.documentVersions?.length) {
-    await db.documentVersions.bulkPut(payload.documentVersions);
+    const storedVersions = vault
+      ? await Promise.all(payload.documentVersions.map((dv) => vault.encodeDocumentVersion(dv)))
+      : payload.documentVersions;
+    await db.documentVersions.bulkPut(storedVersions);
   }
 
   if (options.includeConversations && payload.conversations?.length) {
-    await db.conversations.bulkPut(payload.conversations);
+    const storedConvs = vault
+      ? await Promise.all(payload.conversations.map((c) => vault.encodeConversation(c)))
+      : payload.conversations;
+    await db.conversations.bulkPut(storedConvs);
     if (payload.messages?.length) {
-      await db.messages.bulkPut(payload.messages);
+      const storedMsgs = vault
+        ? await Promise.all(payload.messages.map((m) => vault.encodeChatMessage(m)))
+        : payload.messages;
+      await db.messages.bulkPut(storedMsgs);
     }
   }
 

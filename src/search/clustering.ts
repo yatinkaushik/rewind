@@ -1,6 +1,7 @@
 import { MULTILINGUAL_EMBEDDING_MODEL } from '@/ai/constants';
 import type { RewindDatabase } from '@/db/schema';
-import type { CollectionRecord, DocumentRecord } from '@/types/domain';
+import { VaultLockedError, type VaultManager } from '@/db/vault-manager';
+import type { CollectionItemRecord, CollectionRecord, DocumentRecord } from '@/types/domain';
 import { tokenizeText } from './tokenizer';
 import { cosineSimilarityNormalized, normalizeVector } from './vector';
 
@@ -85,32 +86,43 @@ function updateRunningCentroid(existingBuf: ArrayBuffer, oldCount: number, addit
 export async function assignDocumentToAutoCollection(
   db: RewindDatabase,
   documentId: string,
+  vault?: VaultManager,
 ): Promise<string | null> {
+  if (vault) {
+    await vault.ensureSynced();
+    if (vault.isLockedOrMigrating()) return null;
+  }
   const settings = await db.settings.get('singleton');
   if (settings && settings.autoCollectionsEnabled === false) return null;
 
-  const doc = await db.documents.get(documentId);
-  if (!doc || doc.indexingStatus === 'metadata_only') return null;
+  const rawDoc = await db.documents.get(documentId);
+  if (!rawDoc) return null;
+  if (rawDoc.enc && !vault) throw new VaultLockedError();
+  const doc = vault ? await vault.decodeDocument(rawDoc) : rawDoc;
+  if (doc.indexingStatus === 'metadata_only') return null;
 
   // Respect existing manual curation: if already assigned to an auto cluster, skip duplicate work
   const existingLinks = await db.collectionItems.where('documentId').equals(documentId).toArray();
-  const existingAutoCols = new Set(
-    (await db.collections.where('kind').equals('auto').toArray()).map((c) => c.id),
-  );
+  const rawAutoCollections = await db.collections.where('kind').equals('auto').toArray();
+  const existingAutoCols = new Set(rawAutoCollections.map((c) => c.id));
   if (existingLinks.some((l) => existingAutoCols.has(l.collectionId))) {
     return existingLinks.find((l) => existingAutoCols.has(l.collectionId))?.collectionId ?? null;
   }
 
-  const emb = await db.embeddings.where('documentId').equals(documentId).first();
-  if (!emb || emb.vector.byteLength === 0) return null;
+  const rawEmb = await db.embeddings.where('documentId').equals(documentId).first();
+  if (!rawEmb) return null;
+  if (rawEmb.enc && !vault) throw new VaultLockedError();
+  const emb = vault ? await vault.decodeEmbedding(rawEmb) : rawEmb;
+  if (emb.vector.byteLength === 0) return null;
 
   const docVec = new Float32Array(emb.vector);
   const threshold = similarityThresholdForModel(emb.model);
-  const autoCollections = await db.collections
-    .where('kind')
-    .equals('auto')
-    .and((c) => c.centroidModel === emb.model && Boolean(c.centroidVector))
-    .toArray();
+  const decodedAutoCols = await Promise.all(
+    rawAutoCollections.map((c) => (vault ? vault.decodeCollection(c) : c)),
+  );
+  const autoCollections = decodedAutoCols.filter(
+    (c) => c.centroidModel === emb.model && Boolean(c.centroidVector),
+  );
 
   let bestCol: CollectionRecord | null = null;
   let bestScore = threshold;
@@ -129,30 +141,37 @@ export async function assignDocumentToAutoCollection(
   const now = Date.now();
   if (bestCol && bestCol.centroidVector) {
     const newCentroid = updateRunningCentroid(bestCol.centroidVector, bestCol.documentCount, docVec);
-    await db.transaction('rw', [db.collections, db.collectionItems, db.documents], async () => {
-      await db.collectionItems.put({
-        collectionId: bestCol!.id,
-        documentId,
-        assignmentSource: 'auto',
-        score: Math.round(bestScore * 1000) / 1000,
-        addedAt: now,
-      });
-      const members = await db.collectionItems.where('collectionId').equals(bestCol!.id).toArray();
-      const memberDocs = (await db.documents.bulkGet(members.map((m) => m.documentId))).filter(
-        Boolean,
-      ) as DocumentRecord[];
-      const label = generateCollectionLabel(memberDocs);
-      await db.collections.update(bestCol!.id, {
-        centroidVector: newCentroid,
-        keywords: label.keywords,
-        documentCount: members.length,
-        updatedAt: now,
-      });
+    const existingMembers = await db.collectionItems.where('collectionId').equals(bestCol.id).toArray();
+    const memberIds = Array.from(new Set([...existingMembers.map((m) => m.documentId), documentId]));
+    const rawMemberDocs = (await db.documents.bulkGet(memberIds)).filter(Boolean) as DocumentRecord[];
+    const memberDocs = vault ? await vault.decodeDocuments(rawMemberDocs) : rawMemberDocs;
+    const label = generateCollectionLabel(memberDocs);
+
+    const itemPlain: CollectionItemRecord = {
+      collectionId: bestCol.id,
+      documentId,
+      assignmentSource: 'auto',
+      score: Math.round(bestScore * 1000) / 1000,
+      addedAt: now,
+    };
+    const colPlain: CollectionRecord = {
+      ...bestCol,
+      centroidVector: newCentroid,
+      keywords: label.keywords,
+      documentCount: memberIds.length,
+      updatedAt: now,
+    };
+    const itemStored = vault ? await vault.encodeCollectionItem(itemPlain) : itemPlain;
+    const colStored = vault ? await vault.encodeCollection(colPlain) : colPlain;
+
+    await db.transaction('rw', [db.collections, db.collectionItems], async () => {
+      await db.collectionItems.put(itemStored);
+      await db.collections.put(colStored);
     });
     return bestCol.id;
   }
 
-  // Otherwise check up to 40 recent unclustered documents of same model to form a >= 2 doc cluster
+  // Otherwise check up to 45 recent unclustered documents of same model to form a >= 2 doc cluster
   const allAutoAssignedDocIds = new Set(
     (
       await db.collectionItems
@@ -161,18 +180,21 @@ export async function assignDocumentToAutoCollection(
     ).map((i) => i.documentId),
   );
 
-  const recentDocs = await db.documents.orderBy('lastVisitedAt').reverse().limit(45).toArray();
+  const rawRecentDocs = vault?.isConfigured()
+    ? await vault.decodeDocuments(await db.documents.toArray())
+    : await db.documents.orderBy('lastVisitedAt').reverse().limit(45).toArray();
+  rawRecentDocs.sort((a, b) => b.lastVisitedAt - a.lastVisitedAt);
+  const recentDocs = rawRecentDocs.slice(0, 45);
+
   let bestPeerDoc: DocumentRecord | null = null;
   let bestPeerVec: Float32Array | null = null;
   let bestPeerScore = threshold;
 
   for (const cand of recentDocs) {
     if (cand.id === documentId || allAutoAssignedDocIds.has(cand.id)) continue;
-    const candEmb = await db.embeddings
-      .where('documentId')
-      .equals(cand.id)
-      .and((e) => e.model === emb.model)
-      .first();
+    const rawCandEmbs = await db.embeddings.where('documentId').equals(cand.id).toArray();
+    const candEmbs = vault ? await Promise.all(rawCandEmbs.map((e) => vault.decodeEmbedding(e))) : rawCandEmbs;
+    const candEmb = candEmbs.find((e) => e.model === emb.model);
     if (!candEmb) continue;
     const candVec = new Float32Array(candEmb.vector);
     if (candVec.length !== docVec.length) continue;
@@ -189,34 +211,41 @@ export async function assignDocumentToAutoCollection(
     const centroid = updateRunningCentroid(toArrayBuffer(docVec), 1, bestPeerVec);
     const label = generateCollectionLabel([doc, bestPeerDoc]);
 
+    const colPlain: CollectionRecord = {
+      id: newColId,
+      name: label.name,
+      kind: 'auto',
+      centroidVector: centroid,
+      centroidModel: emb.model,
+      keywords: label.keywords,
+      documentCount: 2,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const itemsPlain: CollectionItemRecord[] = [
+      {
+        collectionId: newColId,
+        documentId: bestPeerDoc.id,
+        assignmentSource: 'auto',
+        score: Math.round(bestPeerScore * 1000) / 1000,
+        addedAt: now,
+      },
+      {
+        collectionId: newColId,
+        documentId,
+        assignmentSource: 'auto',
+        score: Math.round(bestPeerScore * 1000) / 1000,
+        addedAt: now,
+      },
+    ];
+    const [colStored, itemsStored] = await Promise.all([
+      vault ? vault.encodeCollection(colPlain) : Promise.resolve(colPlain),
+      Promise.all(itemsPlain.map((i) => (vault ? vault.encodeCollectionItem(i) : i))),
+    ]);
+
     await db.transaction('rw', [db.collections, db.collectionItems], async () => {
-      await db.collections.put({
-        id: newColId,
-        name: label.name,
-        kind: 'auto',
-        centroidVector: centroid,
-        centroidModel: emb.model,
-        keywords: label.keywords,
-        documentCount: 2,
-        createdAt: now,
-        updatedAt: now,
-      });
-      await db.collectionItems.bulkPut([
-        {
-          collectionId: newColId,
-          documentId: bestPeerDoc!.id,
-          assignmentSource: 'auto',
-          score: Math.round(bestPeerScore * 1000) / 1000,
-          addedAt: now,
-        },
-        {
-          collectionId: newColId,
-          documentId,
-          assignmentSource: 'auto',
-          score: Math.round(bestPeerScore * 1000) / 1000,
-          addedAt: now,
-        },
-      ]);
+      await db.collections.put(colStored);
+      await db.collectionItems.bulkPut(itemsStored);
     });
     return newColId;
   }
@@ -227,20 +256,25 @@ export async function assignDocumentToAutoCollection(
 /**
  * Incrementally assigns any currently unclustered embedded documents (up to cap).
  */
-export async function syncAutoCollections(db: RewindDatabase, limitDocs = 80): Promise<number> {
+export async function syncAutoCollections(
+  db: RewindDatabase,
+  limitDocs = 80,
+  vault?: VaultManager,
+): Promise<number> {
+  if (vault) {
+    await vault.ensureSynced();
+    if (vault.isLockedOrMigrating()) return 0;
+  }
   const settings = await db.settings.get('singleton');
   if (settings && settings.autoCollectionsEnabled === false) return 0;
 
-  const docs = await db.documents
-    .orderBy('lastVisitedAt')
-    .reverse()
-    .filter((d) => d.embeddedChunkCount > 0)
-    .limit(limitDocs)
-    .toArray();
+  const rawDocs = await db.documents.filter((d) => d.embeddedChunkCount > 0).toArray();
+  const docs = vault ? await vault.decodeDocuments(rawDocs) : rawDocs;
+  docs.sort((a, b) => b.lastVisitedAt - a.lastVisitedAt);
 
   let assigned = 0;
-  for (const d of docs) {
-    const res = await assignDocumentToAutoCollection(db, d.id);
+  for (const d of docs.slice(0, limitDocs)) {
+    const res = await assignDocumentToAutoCollection(db, d.id, vault);
     if (res) assigned++;
   }
   return assigned;

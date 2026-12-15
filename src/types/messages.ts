@@ -8,6 +8,7 @@ import type {
   SearchFilters,
   SearchResult,
   StorageStats,
+  VaultStatusPayload,
   VisitRecord,
 } from './domain';
 
@@ -73,6 +74,27 @@ export type RuntimeRequest =
   | { type: 'GET_RELATED_MEMORIES'; documentId: string; limit?: number }
   | { type: 'GET_DOCUMENT_VERSIONS'; documentId: string }
   | { type: 'TRIGGER_QUEUE_PROCESSING' }
+  | { type: 'GET_VAULT_STATUS' }
+  | { type: 'ENABLE_VAULT'; password: string; includeRecoveryKey?: boolean }
+  | { type: 'UNLOCK_VAULT'; password: string }
+  | { type: 'LOCK_VAULT' }
+  | { type: 'CHANGE_VAULT_PASSWORD'; oldPassword: string; newPassword: string }
+  | { type: 'DISABLE_VAULT'; password: string }
+  | { type: 'RECOVER_VAULT_WITH_KEY'; recoveryKey: string; newPassword: string }
+  | {
+      type: 'EXPORT_ENCRYPTED_BACKUP';
+      passphrase: string;
+      includeEmbeddings?: boolean;
+      includeConversations?: boolean;
+    }
+  | { type: 'PREVIEW_ENCRYPTED_BACKUP'; rawJson: string; passphrase: string }
+  | {
+      type: 'RESTORE_ENCRYPTED_BACKUP';
+      rawJson: string;
+      passphrase: string;
+      includeConversations?: boolean;
+    }
+  | { type: 'RESTORE_PLAINTEXT_BACKUP'; rawJson: string; includeConversations?: boolean }
   | { type: 'OFFSCREEN_INIT_EMBEDDER'; modelId: string }
   | { type: 'OFFSCREEN_EMBED_TEXTS'; texts: string[]; modelId: string; role?: 'query' | 'passage' }
   | { type: 'OFFSCREEN_MODEL_STATUS'; status: ModelStatus };
@@ -139,6 +161,17 @@ const VALID_TYPES = new Set<string>([
   'GET_RELATED_MEMORIES',
   'GET_DOCUMENT_VERSIONS',
   'TRIGGER_QUEUE_PROCESSING',
+  'GET_VAULT_STATUS',
+  'ENABLE_VAULT',
+  'UNLOCK_VAULT',
+  'LOCK_VAULT',
+  'CHANGE_VAULT_PASSWORD',
+  'DISABLE_VAULT',
+  'RECOVER_VAULT_WITH_KEY',
+  'EXPORT_ENCRYPTED_BACKUP',
+  'PREVIEW_ENCRYPTED_BACKUP',
+  'RESTORE_ENCRYPTED_BACKUP',
+  'RESTORE_PLAINTEXT_BACKUP',
   'OFFSCREEN_INIT_EMBEDDER',
   'OFFSCREEN_EMBED_TEXTS',
   'OFFSCREEN_MODEL_STATUS',
@@ -147,6 +180,8 @@ const VALID_TYPES = new Set<string>([
 const MAX_TEXT_CHARS = 250_000;
 const MAX_URL_CHARS = 4_096;
 const MAX_QUERY_CHARS = 2_000;
+const MAX_BACKUP_TEXT_CHARS = 75 * 1024 * 1024;
+const MAX_PASSWORD_CHARS = 512;
 
 const CONTENT_SCRIPT_ALLOWED_TYPES = new Set<RuntimeRequest['type']>([
   'CAPTURE_PAGE',
@@ -528,6 +563,130 @@ export function validateRuntimeRequest(raw: unknown): RuntimeRequest | null {
       return { type: 'GET_DOCUMENT_VERSIONS', documentId: raw.documentId.slice(0, 128) };
     }
 
+    case 'GET_VAULT_STATUS':
+    case 'LOCK_VAULT': {
+      return { type: raw.type };
+    }
+
+    case 'ENABLE_VAULT': {
+      if (typeof raw.password !== 'string' || raw.password.length === 0 || raw.password.length > MAX_PASSWORD_CHARS) {
+        return null;
+      }
+      return {
+        type: 'ENABLE_VAULT',
+        password: raw.password,
+        includeRecoveryKey: Boolean(raw.includeRecoveryKey),
+      };
+    }
+
+    case 'UNLOCK_VAULT':
+    case 'DISABLE_VAULT': {
+      if (typeof raw.password !== 'string' || raw.password.length === 0 || raw.password.length > MAX_PASSWORD_CHARS) {
+        return null;
+      }
+      return { type: raw.type, password: raw.password };
+    }
+
+    case 'CHANGE_VAULT_PASSWORD': {
+      if (
+        typeof raw.oldPassword !== 'string' ||
+        raw.oldPassword.length === 0 ||
+        raw.oldPassword.length > MAX_PASSWORD_CHARS ||
+        typeof raw.newPassword !== 'string' ||
+        raw.newPassword.length === 0 ||
+        raw.newPassword.length > MAX_PASSWORD_CHARS
+      ) {
+        return null;
+      }
+      return {
+        type: 'CHANGE_VAULT_PASSWORD',
+        oldPassword: raw.oldPassword,
+        newPassword: raw.newPassword,
+      };
+    }
+
+    case 'RECOVER_VAULT_WITH_KEY': {
+      if (
+        typeof raw.recoveryKey !== 'string' ||
+        raw.recoveryKey.trim().length === 0 ||
+        raw.recoveryKey.length > 256 ||
+        typeof raw.newPassword !== 'string' ||
+        raw.newPassword.length === 0 ||
+        raw.newPassword.length > MAX_PASSWORD_CHARS
+      ) {
+        return null;
+      }
+      return {
+        type: 'RECOVER_VAULT_WITH_KEY',
+        recoveryKey: raw.recoveryKey.trim(),
+        newPassword: raw.newPassword,
+      };
+    }
+
+    case 'EXPORT_ENCRYPTED_BACKUP': {
+      if (typeof raw.passphrase !== 'string' || raw.passphrase.length === 0 || raw.passphrase.length > MAX_PASSWORD_CHARS) {
+        return null;
+      }
+      return {
+        type: 'EXPORT_ENCRYPTED_BACKUP',
+        passphrase: raw.passphrase,
+        includeEmbeddings: Boolean(raw.includeEmbeddings),
+        includeConversations: raw.includeConversations ?? true ? true : false,
+      };
+    }
+
+    case 'PREVIEW_ENCRYPTED_BACKUP': {
+      if (
+        typeof raw.rawJson !== 'string' ||
+        raw.rawJson.length === 0 ||
+        raw.rawJson.length > MAX_BACKUP_TEXT_CHARS ||
+        typeof raw.passphrase !== 'string' ||
+        raw.passphrase.length === 0 ||
+        raw.passphrase.length > MAX_PASSWORD_CHARS
+      ) {
+        return null;
+      }
+      return {
+        type: 'PREVIEW_ENCRYPTED_BACKUP',
+        rawJson: raw.rawJson,
+        passphrase: raw.passphrase,
+      };
+    }
+
+    case 'RESTORE_ENCRYPTED_BACKUP': {
+      if (
+        typeof raw.rawJson !== 'string' ||
+        raw.rawJson.length === 0 ||
+        raw.rawJson.length > MAX_BACKUP_TEXT_CHARS ||
+        typeof raw.passphrase !== 'string' ||
+        raw.passphrase.length === 0 ||
+        raw.passphrase.length > MAX_PASSWORD_CHARS
+      ) {
+        return null;
+      }
+      return {
+        type: 'RESTORE_ENCRYPTED_BACKUP',
+        rawJson: raw.rawJson,
+        passphrase: raw.passphrase,
+        includeConversations: raw.includeConversations ?? true ? true : false,
+      };
+    }
+
+    case 'RESTORE_PLAINTEXT_BACKUP': {
+      if (
+        typeof raw.rawJson !== 'string' ||
+        raw.rawJson.length === 0 ||
+        raw.rawJson.length > MAX_BACKUP_TEXT_CHARS
+      ) {
+        return null;
+      }
+      return {
+        type: 'RESTORE_PLAINTEXT_BACKUP',
+        rawJson: raw.rawJson,
+        includeConversations: raw.includeConversations ?? true ? true : false,
+      };
+    }
+
     case 'OFFSCREEN_INIT_EMBEDDER':
     case 'SWITCH_EMBEDDING_MODEL': {
       if (typeof raw.modelId !== 'string' || raw.modelId.length === 0) return null;
@@ -577,4 +736,4 @@ export interface AskAiResponsePayload {
   assistantMessage: ChatMessageRecord;
 }
 
-export type { StorageStats };
+export type { StorageStats, VaultStatusPayload };

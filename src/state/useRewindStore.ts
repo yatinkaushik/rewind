@@ -17,8 +17,10 @@ import type {
   SearchFilters,
   SearchResult,
   StorageStats,
+  VaultStatusPayload,
   VisitRecord,
 } from '@/types/domain';
+import type { BackupPreviewSummary, RestoreBackupResult } from '@/db/backup';
 import type { BrowsingSession } from '@/search/sessions';
 import type {
   AskAiResponsePayload,
@@ -33,6 +35,7 @@ interface RewindState {
   initialized: boolean;
   activeTab: SidePanelTab;
   settings: RewindSettings | null;
+  vaultStatus: VaultStatusPayload | null;
   modelStatus: ModelStatus | null;
   storageStats: StorageStats | null;
   blockedDomains: BlockedDomainRecord[];
@@ -75,6 +78,30 @@ interface RewindState {
   // Actions
   setActiveTab: (tab: SidePanelTab) => void;
   bootstrap: () => Promise<void>;
+  refreshVaultStatus: () => Promise<VaultStatusPayload>;
+  enableVault: (
+    password: string,
+    includeRecoveryKey?: boolean,
+  ) => Promise<{ status: VaultStatusPayload; recoveryKey?: string }>;
+  unlockVault: (password: string) => Promise<VaultStatusPayload>;
+  lockVault: () => Promise<void>;
+  changeVaultPassword: (oldPassword: string, newPassword: string) => Promise<void>;
+  disableVault: (password: string) => Promise<void>;
+  recoverVaultWithKey: (recoveryKey: string, newPassword: string) => Promise<VaultStatusPayload>;
+  exportEncryptedBackup: (
+    passphrase: string,
+    opts?: { includeEmbeddings?: boolean; includeConversations?: boolean },
+  ) => Promise<Record<string, unknown>>;
+  previewEncryptedBackup: (rawJson: string, passphrase: string) => Promise<BackupPreviewSummary>;
+  restoreEncryptedBackup: (
+    rawJson: string,
+    passphrase: string,
+    includeConversations?: boolean,
+  ) => Promise<RestoreBackupResult>;
+  restorePlaintextBackup: (
+    rawJson: string,
+    includeConversations?: boolean,
+  ) => Promise<RestoreBackupResult>;
   refreshActiveTabDomain: () => Promise<void>;
   refreshStatsAndModel: () => Promise<void>;
   updateSettings: (patch: Partial<Omit<RewindSettings, 'id'>>) => Promise<void>;
@@ -118,6 +145,7 @@ export const useRewindStore = create<RewindState>((set, get) => ({
   initialized: false,
   activeTab: 'search',
   settings: null,
+  vaultStatus: null,
   modelStatus: null,
   storageStats: null,
   blockedDomains: [],
@@ -162,14 +190,43 @@ export const useRewindStore = create<RewindState>((set, get) => ({
     ) {
       (globalThis as { __rewindStatusListenerBound?: boolean }).__rewindStatusListenerBound = true;
       chrome.runtime.onMessage.addListener((msg: unknown) => {
-        if (
-          msg &&
-          typeof msg === 'object' &&
-          (msg as { type?: string }).type === 'OFFSCREEN_MODEL_STATUS'
-        ) {
-          const status = (msg as { status?: ModelStatus }).status;
-          if (status) {
-            set({ modelStatus: status });
+        if (msg && typeof msg === 'object') {
+          const type = (msg as { type?: string }).type;
+          if (type === 'OFFSCREEN_MODEL_STATUS') {
+            const status = (msg as { status?: ModelStatus }).status;
+            if (status) {
+              set({ modelStatus: status });
+            }
+          } else if (type === 'VAULT_STATUS_BROADCAST') {
+            const status = (msg as { status?: VaultStatusPayload }).status;
+            if (status) {
+              const isLocked =
+                status.state === 'locked' ||
+                status.state === 'migrating_encrypt' ||
+                status.state === 'migrating_decrypt';
+              set((prev) => ({
+                vaultStatus: status,
+                ...(isLocked
+                  ? {
+                      blockedDomains: [],
+                      searchResults: [],
+                      conversations: [],
+                      activeConversationId: null,
+                      messages: [],
+                      timelineDocs: [],
+                      visitsByDoc: {},
+                      timelineTotal: 0,
+                      collections: [],
+                      activeCollectionId: null,
+                      collectionDocs: [],
+                      sessions: [],
+                      settings: prev.settings
+                        ? { ...prev.settings, perSiteDisabledDomains: [], hasGeminiApiKey: false }
+                        : null,
+                    }
+                  : {}),
+              }));
+            }
           }
         }
         return false;
@@ -177,26 +234,46 @@ export const useRewindStore = create<RewindState>((set, get) => ({
     }
 
     try {
-      const [settings, modelStatus, storageStats, blockedDomains, conversations, collections] = await Promise.all([
+      const [vaultStatus, settings, modelStatus, storageStats] = await Promise.all([
+        sendRuntimeMessage<VaultStatusPayload>({ type: 'GET_VAULT_STATUS' }),
         sendRuntimeMessage<RewindSettings>({ type: 'GET_SETTINGS' }),
         sendRuntimeMessage<ModelStatus>({ type: 'GET_MODEL_STATUS' }),
         sendRuntimeMessage<StorageStats>({ type: 'GET_STORAGE_STATS' }),
-        sendRuntimeMessage<BlockedDomainRecord[]>({ type: 'GET_BLOCKED_DOMAINS' }),
-        sendRuntimeMessage<ConversationRecord[]>({ type: 'LIST_CONVERSATIONS' }),
-        sendRuntimeMessage<CollectionRecord[]>({ type: 'LIST_COLLECTIONS' }),
       ]);
       applyThemePreference(settings.theme);
+
+      const readable =
+        vaultStatus.state === 'unconfigured' || vaultStatus.state === 'unlocked';
+      const [blockedDomains, conversations, collections] = readable
+        ? await Promise.all([
+            sendRuntimeMessage<BlockedDomainRecord[]>({ type: 'GET_BLOCKED_DOMAINS' }),
+            sendRuntimeMessage<ConversationRecord[]>({ type: 'LIST_CONVERSATIONS' }),
+            sendRuntimeMessage<CollectionRecord[]>({ type: 'LIST_COLLECTIONS' }),
+          ])
+        : [[], [], []];
+
       set({
         initialized: true,
+        vaultStatus,
         settings,
         modelStatus,
         storageStats,
         blockedDomains,
         conversations,
         collections,
+        ...(readable
+          ? {}
+          : {
+              searchResults: [],
+              timelineDocs: [],
+              visitsByDoc: {},
+              timelineTotal: 0,
+              sessions: [],
+              messages: [],
+            }),
       });
       await get().refreshActiveTabDomain();
-      if (typeof window !== 'undefined' && window.location.search) {
+      if (readable && typeof window !== 'undefined' && window.location.search) {
         const params = new URLSearchParams(window.location.search);
         const initialQ = params.get('q')?.trim();
         if (initialQ) {
@@ -576,6 +653,119 @@ export const useRewindStore = create<RewindState>((set, get) => ({
       includeEmbeddings: opts.includeEmbeddings,
       includeConversations: opts.includeConversations,
     });
+  },
+
+  refreshVaultStatus: async () => {
+    const status = await sendRuntimeMessage<VaultStatusPayload>({ type: 'GET_VAULT_STATUS' });
+    set({ vaultStatus: status });
+    return status;
+  },
+
+  enableVault: async (password, includeRecoveryKey = true) => {
+    const res = await sendRuntimeMessage<{ status: VaultStatusPayload; recoveryKey?: string }>({
+      type: 'ENABLE_VAULT',
+      password,
+      includeRecoveryKey,
+    });
+    set({ vaultStatus: res.status });
+    await get().bootstrap();
+    return res;
+  },
+
+  unlockVault: async (password) => {
+    const status = await sendRuntimeMessage<VaultStatusPayload>({
+      type: 'UNLOCK_VAULT',
+      password,
+    });
+    set({ vaultStatus: status });
+    await get().bootstrap();
+    return status;
+  },
+
+  lockVault: async () => {
+    const status = await sendRuntimeMessage<VaultStatusPayload>({ type: 'LOCK_VAULT' });
+    set({
+      vaultStatus: status,
+      blockedDomains: [],
+      searchResults: [],
+      conversations: [],
+      activeConversationId: null,
+      messages: [],
+      timelineDocs: [],
+      visitsByDoc: {},
+      timelineTotal: 0,
+      collections: [],
+      activeCollectionId: null,
+      collectionDocs: [],
+      sessions: [],
+    });
+  },
+
+  changeVaultPassword: async (oldPassword, newPassword) => {
+    const status = await sendRuntimeMessage<VaultStatusPayload>({
+      type: 'CHANGE_VAULT_PASSWORD',
+      oldPassword,
+      newPassword,
+    });
+    set({ vaultStatus: status });
+  },
+
+  disableVault: async (password) => {
+    const status = await sendRuntimeMessage<VaultStatusPayload>({
+      type: 'DISABLE_VAULT',
+      password,
+    });
+    set({ vaultStatus: status });
+    await get().bootstrap();
+  },
+
+  recoverVaultWithKey: async (recoveryKey, newPassword) => {
+    const status = await sendRuntimeMessage<VaultStatusPayload>({
+      type: 'RECOVER_VAULT_WITH_KEY',
+      recoveryKey,
+      newPassword,
+    });
+    set({ vaultStatus: status });
+    await get().bootstrap();
+    return status;
+  },
+
+  exportEncryptedBackup: async (passphrase, opts = {}) => {
+    return sendRuntimeMessage<Record<string, unknown>>({
+      type: 'EXPORT_ENCRYPTED_BACKUP',
+      passphrase,
+      includeEmbeddings: opts.includeEmbeddings,
+      includeConversations: opts.includeConversations ?? true,
+    });
+  },
+
+  previewEncryptedBackup: async (rawJson, passphrase) => {
+    return sendRuntimeMessage<BackupPreviewSummary>({
+      type: 'PREVIEW_ENCRYPTED_BACKUP',
+      rawJson,
+      passphrase,
+    });
+  },
+
+  restoreEncryptedBackup: async (rawJson, passphrase, includeConversations = true) => {
+    const res = await sendRuntimeMessage<RestoreBackupResult>({
+      type: 'RESTORE_ENCRYPTED_BACKUP',
+      rawJson,
+      passphrase,
+      includeConversations,
+    });
+    await get().bootstrap();
+    return res;
+  },
+
+  restorePlaintextBackup: async (rawJson, includeConversations = true) => {
+    const res = await sendRuntimeMessage<RestoreBackupResult>({
+      type: 'RESTORE_PLAINTEXT_BACKUP',
+      rawJson,
+      includeConversations,
+    });
+    await get().bootstrap();
+    return res;
   },
 
   clearAllData: async (resetSettings = false) => {

@@ -1,5 +1,6 @@
 import type { RewindDatabase } from './schema';
 import type { RewindRepository } from './repository';
+import { VaultLockedError } from './vault-manager';
 import { assignDocumentToAutoCollection } from '@/search/clustering';
 import { updateKnowledgeGraphForDocument } from '@/search/knowledge-graph';
 import type { ChunkRecord, IndexingJobRecord } from '@/types/domain';
@@ -101,7 +102,8 @@ export class DurableIndexingQueue {
     succeeded: number;
     failed: number;
   }> {
-    if (this.draining) {
+    await this.repo.vault.ensureSynced();
+    if (this.draining || this.repo.vault.isLockedOrMigrating()) {
       return { processed: 0, succeeded: 0, failed: 0 };
     }
     this.draining = true;
@@ -179,12 +181,16 @@ export class DurableIndexingQueue {
         return false;
       }
 
-      const chunks = await this.db.chunks
+      const rawChunks = await this.db.chunks
         .where('documentId')
         .equals(job.documentId)
-        .sortBy('chunkIndex');
+        .toArray();
+      const decodedChunks = await Promise.all(
+        rawChunks.map((c) => this.repo.vault.decodeChunk(c)),
+      );
+      decodedChunks.sort((a, b) => a.chunkIndex - b.chunkIndex);
 
-      if (chunks.length === 0) {
+      if (decodedChunks.length === 0) {
         await this.db.indexingJobs.update(job.id, {
           status: 'completed',
           updatedAt: this.now(),
@@ -192,7 +198,7 @@ export class DurableIndexingQueue {
         return true;
       }
 
-      const { model, vectors } = await this.embedHandler(job.documentId, chunks);
+      const { model, vectors } = await this.embedHandler(job.documentId, decodedChunks);
 
       // Verify document & job were not cancelled/deleted while embedding ran
       const stillExists = await this.db.documents.get(job.documentId);
@@ -205,18 +211,28 @@ export class DurableIndexingQueue {
         return false;
       }
 
-      if (vectors.length !== chunks.length) {
-        throw new Error(`Embedding count mismatch: expected ${chunks.length}, got ${vectors.length}`);
+      if (vectors.length !== decodedChunks.length) {
+        throw new Error(
+          `Embedding count mismatch: expected ${decodedChunks.length}, got ${vectors.length}`,
+        );
       }
 
-      const pairs = chunks.map((chunk, idx) => ({
+      const pairs = decodedChunks.map((chunk, idx) => ({
         chunkId: chunk.id,
         vector: vectors[idx]!,
       }));
 
       await this.repo.saveChunkEmbeddings(job.documentId, model, pairs);
-      await assignDocumentToAutoCollection(this.db, job.documentId).catch(() => undefined);
-      await updateKnowledgeGraphForDocument(this.db, job.documentId).catch(() => undefined);
+      await assignDocumentToAutoCollection(
+        this.db,
+        job.documentId,
+        this.repo.vault,
+      ).catch(() => undefined);
+      await updateKnowledgeGraphForDocument(
+        this.db,
+        job.documentId,
+        this.repo.vault,
+      ).catch(() => undefined);
       await this.db.indexingJobs.update(job.id, {
         status: 'completed',
         lockedAt: undefined,
@@ -225,6 +241,19 @@ export class DurableIndexingQueue {
       });
       return true;
     } catch (err) {
+      if (err instanceof VaultLockedError) {
+        const currentJob = await this.db.indexingJobs.get(job.id);
+        if (currentJob && currentJob.status !== 'cancelled') {
+          await this.db.indexingJobs.update(job.id, {
+            status: 'queued',
+            attempts: Math.max(0, currentJob.attempts - 1),
+            lockedAt: undefined,
+            lastError: 'Paused while vault is locked',
+            updatedAt: this.now(),
+          });
+        }
+        return false;
+      }
       const message = err instanceof Error ? err.message : String(err);
       const updated = await this.db.indexingJobs.get(job.id);
       if (!updated || updated.status === 'cancelled') return false;

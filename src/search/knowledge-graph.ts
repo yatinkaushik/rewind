@@ -1,5 +1,6 @@
 import { MULTILINGUAL_EMBEDDING_MODEL } from '@/ai/constants';
 import type { RewindDatabase } from '@/db/schema';
+import { VaultLockedError, type VaultManager } from '@/db/vault-manager';
 import type { DocumentRecord, GraphEdgeRecord, RelatedMemoryItem } from '@/types/domain';
 import { tokenizeText } from './tokenizer';
 import { cosineSimilarityNormalized } from './vector';
@@ -68,42 +69,78 @@ export function extractTechnicalEntities(title: string, text: string): string[] 
 export async function updateKnowledgeGraphForDocument(
   db: RewindDatabase,
   documentId: string,
+  vault?: VaultManager,
 ): Promise<GraphEdgeRecord[]> {
-  const doc = await db.documents.get(documentId);
-  if (!doc) return [];
+  if (vault) {
+    await vault.ensureSynced();
+    vault.assertReadable();
+  }
+  const rawDoc = await db.documents.get(documentId);
+  if (!rawDoc) return [];
+  if (rawDoc.enc && !vault) throw new VaultLockedError();
+  const doc = vault ? await vault.decodeDocument(rawDoc) : rawDoc;
 
   const now = Date.now();
   const srcEntities = extractTechnicalEntities(doc.title, doc.text);
   const srcEntityMap = new Map(srcEntities.map((e) => [e.toLowerCase(), e]));
   const titleTerms = tokenizeText(doc.title).filter((t) => t.length >= 4).slice(0, 5);
+  const kwLookupTerms = vault
+    ? await Promise.all(titleTerms.map((t) => vault.blindTerm(t)))
+    : titleTerms;
 
-  const [srcEmb, srcColLinks, sameDomainDocs, nearbyVisits, kwPostings, recentDocs] = await Promise.all([
+  const isVault = Boolean(vault?.isConfigured());
+  const [rawSrcEmb, srcColLinks, kwPostings, rawDocsPool, rawVisitsPool] = await Promise.all([
     db.embeddings.where('documentId').equals(documentId).first(),
     db.collectionItems.where('documentId').equals(documentId).toArray(),
-    db.documents.where('domain').equals(doc.domain).limit(12).toArray(),
-    db.visits
-      .where('visitedAt')
-      .between(doc.lastVisitedAt - SESSION_COVISIT_WINDOW_MS, doc.lastVisitedAt + SESSION_COVISIT_WINDOW_MS)
-      .limit(20)
-      .toArray(),
-    titleTerms.length > 0
-      ? db.keywordIndex.where('term').anyOf(titleTerms).limit(40).toArray()
+    kwLookupTerms.length > 0
+      ? db.keywordIndex.where('term').anyOf(kwLookupTerms).limit(40).toArray()
       : Promise.resolve([]),
-    db.documents.orderBy('lastVisitedAt').reverse().limit(25).toArray(),
+    isVault
+      ? db.documents.toArray()
+      : db.documents.orderBy('lastVisitedAt').reverse().limit(60).toArray(),
+    isVault
+      ? db.visits.toArray()
+      : db.visits
+          .where('visitedAt')
+          .between(
+            doc.lastVisitedAt - SESSION_COVISIT_WINDOW_MS,
+            doc.lastVisitedAt + SESSION_COVISIT_WINDOW_MS,
+          )
+          .limit(20)
+          .toArray(),
   ]);
+
+  if (rawSrcEmb?.enc && !vault) throw new VaultLockedError();
+  const srcEmb = rawSrcEmb ? (vault ? await vault.decodeEmbedding(rawSrcEmb) : rawSrcEmb) : undefined;
+  const decodedPoolDocs = vault ? await vault.decodeDocuments(rawDocsPool) : rawDocsPool;
+  const decodedVisitsPool = vault
+    ? await Promise.all(rawVisitsPool.map((v) => vault.decodeVisit(v)))
+    : rawVisitsPool;
+
+  const sameDomainDocs = decodedPoolDocs.filter((d) => d.domain === doc.domain).slice(0, 12);
+  const recentDocs = [...decodedPoolDocs].sort((a, b) => b.lastVisitedAt - a.lastVisitedAt).slice(0, 25);
+  const nearbyVisits = decodedVisitsPool
+    .filter(
+      (v) =>
+        v.visitedAt >= doc.lastVisitedAt - SESSION_COVISIT_WINDOW_MS &&
+        v.visitedAt <= doc.lastVisitedAt + SESSION_COVISIT_WINDOW_MS,
+    )
+    .slice(0, 20);
 
   const srcColIds = new Set(srcColLinks.map((l) => l.collectionId));
   const sharedCollectionMap = new Map<string, string>();
   const collectionCandidateIds: string[] = [];
   if (srcColIds.size > 0) {
     const colIdsArr = Array.from(srcColIds);
-    const [colRecords, siblingLinks] = await Promise.all([
+    const [rawColRecords, siblingLinks] = await Promise.all([
       db.collections.bulkGet(colIdsArr),
       db.collectionItems.where('collectionId').anyOf(colIdsArr).limit(30).toArray(),
     ]);
     const colNameById = new Map<string, string>();
-    for (const c of colRecords) {
-      if (c) colNameById.set(c.id, c.name);
+    for (const rawC of rawColRecords) {
+      if (!rawC) continue;
+      const c = vault ? await vault.decodeCollection(rawC) : rawC;
+      colNameById.set(c.id, c.name);
     }
     for (const sl of siblingLinks) {
       if (sl.documentId !== documentId) {
@@ -130,21 +167,25 @@ export async function updateKnowledgeGraphForDocument(
   const boundedCandIds = Array.from(candidateIds).slice(0, 60);
   if (boundedCandIds.length === 0) return [];
 
-  const candidateDocs = (await db.documents.bulkGet(boundedCandIds)).filter(
+  const rawCandDocs = (await db.documents.bulkGet(boundedCandIds)).filter(
     (d): d is DocumentRecord => Boolean(d),
   );
+  const candidateDocs = vault ? await vault.decodeDocuments(rawCandDocs) : rawCandDocs;
 
   // Batch load first embedding per candidate strictly matching srcEmb.model
   const candVecMap = new Map<string, Float32Array>();
   const srcVec = srcEmb && srcEmb.vector.byteLength > 0 ? new Float32Array(srcEmb.vector) : null;
   if (srcEmb && srcVec) {
-    const candEmbs = await db.embeddings
-      .where('documentId')
-      .anyOf(boundedCandIds)
-      .and((e) => e.model === srcEmb.model && e.vector.byteLength === srcEmb.vector.byteLength)
-      .toArray();
-    for (const ce of candEmbs) {
-      if (!candVecMap.has(ce.documentId)) {
+    const rawCandEmbs = await db.embeddings.where('documentId').anyOf(boundedCandIds).toArray();
+    const decodedCandEmbs = vault
+      ? await Promise.all(rawCandEmbs.map((e) => vault.decodeEmbedding(e)))
+      : rawCandEmbs;
+    for (const ce of decodedCandEmbs) {
+      if (
+        ce.model === srcEmb.model &&
+        ce.vector.byteLength === srcEmb.vector.byteLength &&
+        !candVecMap.has(ce.documentId)
+      ) {
         candVecMap.set(ce.documentId, new Float32Array(ce.vector));
       }
     }
@@ -215,11 +256,14 @@ export async function updateKnowledgeGraphForDocument(
 
   computed.sort((a, b) => b.weight - a.weight || b.updatedAt - a.updatedAt);
   const topEdges = computed.slice(0, MAX_EDGES_PER_DOC);
+  const storedEdges = vault
+    ? await Promise.all(topEdges.map((e) => vault.encodeGraphEdge(e)))
+    : topEdges;
 
   await db.transaction('rw', [db.graphEdges], async () => {
     await db.graphEdges.where('sourceDocId').equals(documentId).delete();
-    if (topEdges.length > 0) {
-      await db.graphEdges.bulkPut(topEdges);
+    if (storedEdges.length > 0) {
+      await db.graphEdges.bulkPut(storedEdges);
     }
     const totalEdges = await db.graphEdges.count();
     if (totalEdges > MAX_TOTAL_GRAPH_EDGES) {
@@ -242,12 +286,26 @@ export async function getRelatedMemories(
   db: RewindDatabase,
   documentId: string,
   limit = 5,
+  vault?: VaultManager,
 ): Promise<RelatedMemoryItem[]> {
-  let outgoing = await db.graphEdges.where('sourceDocId').equals(documentId).toArray();
-  const incoming = await db.graphEdges.where('targetDocId').equals(documentId).toArray();
+  if (vault) {
+    await vault.ensureSynced();
+    vault.assertReadable();
+  }
+  const [rawOutgoing, rawIncoming] = await Promise.all([
+    db.graphEdges.where('sourceDocId').equals(documentId).toArray(),
+    db.graphEdges.where('targetDocId').equals(documentId).toArray(),
+  ]);
+
+  let outgoing = vault
+    ? await Promise.all(rawOutgoing.map((e) => vault.decodeGraphEdge(e)))
+    : rawOutgoing;
+  const incoming = vault
+    ? await Promise.all(rawIncoming.map((e) => vault.decodeGraphEdge(e)))
+    : rawIncoming;
 
   if (outgoing.length === 0 && incoming.length === 0) {
-    outgoing = await updateKnowledgeGraphForDocument(db, documentId);
+    outgoing = await updateKnowledgeGraphForDocument(db, documentId, vault);
   }
 
   const byTarget = new Map<string, GraphEdgeRecord>();
@@ -266,10 +324,13 @@ export async function getRelatedMemories(
 
   if (ranked.length === 0) return [];
 
-  const targetDocs = await db.documents.bulkGet(ranked.map(([id]) => id));
+  const rawTargetDocs = (await db.documents.bulkGet(ranked.map(([id]) => id))).filter(
+    Boolean,
+  ) as DocumentRecord[];
+  const targetDocs = vault ? await vault.decodeDocuments(rawTargetDocs) : rawTargetDocs;
   const docMap = new Map<string, DocumentRecord>();
   for (const d of targetDocs) {
-    if (d) docMap.set(d.id, d);
+    docMap.set(d.id, d);
   }
 
   const results: RelatedMemoryItem[] = [];

@@ -18,7 +18,7 @@ import type {
   VisitRecord,
 } from '@/types/domain';
 
-export const CURRENT_SCHEMA_VERSION = 5;
+export const CURRENT_SCHEMA_VERSION = 6;
 
 export const DEFAULT_SETTINGS: RewindSettings = {
   id: 'singleton',
@@ -37,6 +37,7 @@ export const DEFAULT_SETTINGS: RewindSettings = {
   embeddingModel: 'Xenova/all-MiniLM-L6-v2',
   autoCollectionsEnabled: true,
   maxVersionsPerDoc: 5,
+  vaultAutoLockMinutes: 15,
   perSiteDisabledDomains: [],
   updatedAt: 0,
 };
@@ -128,6 +129,20 @@ export class RewindDatabase extends Dexie {
           .modify((s: Partial<RewindSettings>) => {
             if (s.maxVersionsPerDoc === undefined) {
               s.maxVersionsPerDoc = 5;
+            }
+          });
+      });
+
+    // v6: adds Vault security state defaults without breaking unvaulted plaintext libraries
+    this.version(6)
+      .stores({})
+      .upgrade(async (tx) => {
+        await tx
+          .table('settings')
+          .toCollection()
+          .modify((s: Partial<RewindSettings>) => {
+            if (s.vaultAutoLockMinutes === undefined) {
+              s.vaultAutoLockMinutes = 15;
             }
           });
       });

@@ -1,0 +1,1280 @@
+import {
+  buildRecordAad,
+  createVaultHeader,
+  decryptBytes,
+  decryptJsonPayload,
+  encryptBytes,
+  encryptJsonPayload,
+  hmacBlindToken,
+  rewrapMasterWithNewPassword,
+  rewrapVaultPassword,
+  toBase64,
+  fromBase64,
+  unwrapVaultWithPassword,
+  unwrapVaultWithRecoveryKey,
+  zeroFill,
+  type DerivedVaultKeys,
+  type EncryptedEnvelope,
+  type VaultHeaderRecord,
+} from '@/crypto/vault-crypto';
+import { countTermFrequencies, tokenizeText } from '@/search/tokenizer';
+import type {
+  BlockedDomainRecord,
+  ChatMessageRecord,
+  ChunkRecord,
+  CollectionItemRecord,
+  CollectionRecord,
+  ConversationRecord,
+  DocumentRecord,
+  DocumentVersionRecord,
+  EmbeddingRecord,
+  GraphEdgeRecord,
+  KeywordIndexEntry,
+  RewindSettings,
+  VaultState,
+  VaultStatusPayload,
+  VisitRecord,
+} from '@/types/domain';
+import type { RewindDatabase } from './schema';
+
+export class VaultLockedError extends Error {
+  constructor(message = 'Vault is locked. Unlock to access browsing memories.') {
+    super(message);
+    this.name = 'VaultLockedError';
+  }
+}
+
+export const VAULT_META_STATE = 'vault_state';
+export const VAULT_META_HEADER = 'vault_header';
+export const VAULT_META_JOURNAL = 'vault_migration_journal';
+
+interface MigrationJournal {
+  target: 'encrypt' | 'decrypt';
+  stage: string;
+  done: number;
+  total: number;
+  startedAt: number;
+}
+
+interface SecretDocFields {
+  url: string;
+  canonicalUrl?: string;
+  domain: string;
+  title: string;
+  description: string;
+  text: string;
+  language?: string;
+  category: DocumentRecord['category'];
+  contentHash: string;
+  firstVisitedAt: number;
+  lastVisitedAt: number;
+  visitCount: number;
+  wordCount: number;
+  charCount: number;
+  originalCharCount: number;
+  isTruncated: boolean;
+  source: DocumentRecord['source'];
+  pdfMeta?: DocumentRecord['pdfMeta'];
+  updatedAt: number;
+}
+
+interface SecretEmbeddingFields {
+  model: string;
+  dimensions: number;
+  vectorFormat?: 'float32' | 'int8_q1';
+  qScale?: number;
+  vectorB64: string;
+  createdAt: number;
+}
+
+export class VaultManager {
+  private keys: DerivedVaultKeys | null = null;
+  private cachedState: VaultState = 'unconfigured';
+  private hasRecoveryKey = false;
+  private autoLockMinutes = 15;
+  private lastActivityAt = Date.now();
+  private lastLockedReason: string | undefined;
+  private migrationProgress: VaultStatusPayload['migrationProgress'] | undefined;
+  private syncedOnce = false;
+  private readonly lockListeners = new Set<(reason?: string) => void>();
+
+  constructor(private readonly db: RewindDatabase) {}
+
+  async ensureSynced(): Promise<void> {
+    if (!this.syncedOnce) {
+      await this.syncStateFromDb();
+    }
+  }
+
+  onLock(listener: (reason?: string) => void): () => void {
+    this.lockListeners.add(listener);
+    return () => this.lockListeners.delete(listener);
+  }
+
+  touchActivity(): void {
+    this.lastActivityAt = Date.now();
+  }
+
+  getLastActivityAt(): number {
+    return this.lastActivityAt;
+  }
+
+  getAutoLockMinutes(): number {
+    return this.autoLockMinutes;
+  }
+
+  isConfigured(): boolean {
+    return this.cachedState !== 'unconfigured';
+  }
+
+  isUnlocked(): boolean {
+    return this.cachedState === 'unlocked' && this.keys !== null;
+  }
+
+  isLockedOrMigrating(): boolean {
+    return (
+      this.cachedState === 'locked' ||
+      this.cachedState === 'migrating_encrypt' ||
+      this.cachedState === 'migrating_decrypt'
+    );
+  }
+
+  requireUnlockedKeys(): DerivedVaultKeys | null {
+    if (this.cachedState === 'unconfigured') return null;
+    if (!this.keys || this.cachedState !== 'unlocked') {
+      throw new VaultLockedError();
+    }
+    this.touchActivity();
+    return this.keys;
+  }
+
+  assertReadable(): void {
+    if (this.cachedState === 'unconfigured') return;
+    if (!this.keys || this.cachedState !== 'unlocked') {
+      throw new VaultLockedError();
+    }
+    this.touchActivity();
+  }
+
+  async syncStateFromDb(): Promise<VaultStatusPayload> {
+    const [stateRow, headerRow, journalRow, settingsRow] = await Promise.all([
+      this.db.schemaMeta.get(VAULT_META_STATE),
+      this.db.schemaMeta.get(VAULT_META_HEADER),
+      this.db.schemaMeta.get(VAULT_META_JOURNAL),
+      this.db.settings.get('singleton'),
+    ]);
+
+    this.autoLockMinutes = settingsRow?.vaultAutoLockMinutes ?? 15;
+    if (headerRow?.value) {
+      try {
+        const hdr = JSON.parse(headerRow.value) as VaultHeaderRecord;
+        this.hasRecoveryKey = Boolean(hdr.recoveryWrappedMasterB64);
+      } catch {
+        this.hasRecoveryKey = false;
+      }
+    } else {
+      this.hasRecoveryKey = false;
+    }
+
+    const persisted = stateRow?.value;
+    if (persisted === 'migrating_encrypt' || persisted === 'migrating_decrypt') {
+      this.cachedState = persisted;
+      if (journalRow?.value) {
+        try {
+          const j = JSON.parse(journalRow.value) as MigrationJournal;
+          this.migrationProgress = { done: j.done, total: j.total, stage: j.stage };
+        } catch {
+          this.migrationProgress = undefined;
+        }
+      }
+    } else if (persisted === 'enabled' && headerRow?.value) {
+      this.cachedState = this.keys ? 'unlocked' : 'locked';
+      this.migrationProgress = undefined;
+    } else {
+      this.cachedState = 'unconfigured';
+      this.keys = null;
+      this.migrationProgress = undefined;
+    }
+
+    this.syncedOnce = true;
+    return this.getStatus();
+  }
+
+  getStatus(): VaultStatusPayload {
+    return {
+      state: this.cachedState,
+      autoLockMinutes: this.autoLockMinutes,
+      hasRecoveryKey: this.hasRecoveryKey,
+      migrationProgress: this.migrationProgress,
+      lastLockedReason: this.lastLockedReason,
+    };
+  }
+
+  lock(reason = 'manual'): VaultStatusPayload {
+    this.keys = null;
+    if (this.cachedState === 'unlocked') {
+      this.cachedState = 'locked';
+    }
+    this.lastLockedReason = reason;
+    for (const fn of this.lockListeners) {
+      try {
+        fn(reason);
+      } catch {
+        // Isolate lock listeners cleanly
+      }
+    }
+    return this.getStatus();
+  }
+
+  checkInactivityLock(now = Date.now()): boolean {
+    if (!this.isUnlocked() || this.autoLockMinutes <= 0) return false;
+    const elapsedMs = now - this.lastActivityAt;
+    if (elapsedMs >= this.autoLockMinutes * 60_000) {
+      this.lock('inactivity_timeout');
+      return true;
+    }
+    return false;
+  }
+
+  private async readHeader(): Promise<VaultHeaderRecord> {
+    const row = await this.db.schemaMeta.get(VAULT_META_HEADER);
+    if (!row?.value) throw new Error('Vault header not found.');
+    return JSON.parse(row.value) as VaultHeaderRecord;
+  }
+
+  async unlock(password: string): Promise<VaultStatusPayload> {
+    await this.syncStateFromDb();
+    if (this.cachedState === 'migrating_encrypt') {
+      return this.resumeEncryptMigration(password);
+    }
+    if (this.cachedState === 'migrating_decrypt') {
+      return this.resumeDecryptMigration(password);
+    }
+    if (this.cachedState === 'unconfigured') {
+      return this.getStatus();
+    }
+    const header = await this.readHeader();
+    const { keys } = await unwrapVaultWithPassword(header, password);
+    this.keys = keys;
+    this.cachedState = 'unlocked';
+    this.lastLockedReason = undefined;
+    this.touchActivity();
+    return this.getStatus();
+  }
+
+  async recoverWithKeyAndResetPassword(
+    recoveryKey: string,
+    newPassword: string,
+  ): Promise<VaultStatusPayload> {
+    await this.syncStateFromDb();
+    const header = await this.readHeader();
+    const { keys, recoveredMasterCopy } = await unwrapVaultWithRecoveryKey(header, recoveryKey);
+    try {
+      const updatedHeader = await rewrapMasterWithNewPassword(
+        header,
+        recoveredMasterCopy,
+        newPassword,
+      );
+      await this.db.schemaMeta.put({
+        key: VAULT_META_HEADER,
+        value: JSON.stringify(updatedHeader),
+        updatedAt: Date.now(),
+      });
+      this.keys = keys;
+      if (this.cachedState === 'migrating_encrypt') {
+        await this.runEncryptMigrationLoop(keys);
+      } else {
+        this.cachedState = 'unlocked';
+      }
+      this.lastLockedReason = undefined;
+      this.touchActivity();
+      return this.getStatus();
+    } finally {
+      zeroFill(recoveredMasterCopy);
+    }
+  }
+
+  async changePassword(oldPassword: string, newPassword: string): Promise<VaultStatusPayload> {
+    const header = await this.readHeader();
+    const { updatedHeader, keys } = await rewrapVaultPassword(header, oldPassword, newPassword);
+    await this.db.schemaMeta.put({
+      key: VAULT_META_HEADER,
+      value: JSON.stringify(updatedHeader),
+      updatedAt: Date.now(),
+    });
+    this.keys = keys;
+    this.cachedState = 'unlocked';
+    this.touchActivity();
+    return this.getStatus();
+  }
+
+  // ---- Per-table deterministic record codecs (no-op when unconfigured) ----
+
+  async blindTerm(term: string): Promise<string> {
+    const keys = this.requireUnlockedKeys();
+    if (!keys) return term;
+    return hmacBlindToken(keys.idxKey, term);
+  }
+
+  async encodeDocument(doc: DocumentRecord): Promise<DocumentRecord> {
+    const keys = this.requireUnlockedKeys();
+    if (!keys) return doc;
+    const payload: SecretDocFields = {
+      url: doc.url,
+      canonicalUrl: doc.canonicalUrl,
+      domain: doc.domain,
+      title: doc.title,
+      description: doc.description,
+      text: doc.text,
+      language: doc.language,
+      category: doc.category,
+      contentHash: doc.contentHash,
+      firstVisitedAt: doc.firstVisitedAt,
+      lastVisitedAt: doc.lastVisitedAt,
+      visitCount: doc.visitCount,
+      wordCount: doc.wordCount,
+      charCount: doc.charCount,
+      originalCharCount: doc.originalCharCount,
+      isTruncated: doc.isTruncated,
+      source: doc.source,
+      pdfMeta: doc.pdfMeta,
+      updatedAt: doc.updatedAt,
+    };
+    const enc = await encryptJsonPayload(
+      keys.encKey,
+      payload,
+      buildRecordAad(6, 'documents', doc.id),
+    );
+    return {
+      id: doc.id,
+      url: '',
+      domain: '',
+      title: '',
+      description: '',
+      text: '',
+      category: 'general',
+      contentHash: '',
+      firstVisitedAt: 0,
+      lastVisitedAt: 0,
+      visitCount: 0,
+      wordCount: 0,
+      charCount: 0,
+      originalCharCount: 0,
+      isTruncated: false,
+      source: 'captured',
+      indexingStatus: doc.indexingStatus,
+      chunkCount: doc.chunkCount,
+      embeddedChunkCount: doc.embeddedChunkCount,
+      updatedAt: 0,
+      enc,
+    };
+  }
+
+  async decodeDocument(row: DocumentRecord): Promise<DocumentRecord> {
+    const keys = this.requireUnlockedKeys();
+    if (!keys || !row.enc) return row;
+    const payload = await decryptJsonPayload<SecretDocFields>(
+      keys.encKey,
+      row.enc,
+      buildRecordAad(6, 'documents', row.id),
+    );
+    return {
+      id: row.id,
+      ...payload,
+      indexingStatus: row.indexingStatus,
+      chunkCount: row.chunkCount,
+      embeddedChunkCount: row.embeddedChunkCount,
+    };
+  }
+
+  async decodeDocuments(rows: DocumentRecord[]): Promise<DocumentRecord[]> {
+    this.assertReadable();
+    if (!this.keys) return rows;
+    return Promise.all(rows.map((r) => this.decodeDocument(r)));
+  }
+
+  async encodeVisit(v: VisitRecord): Promise<VisitRecord> {
+    const keys = this.requireUnlockedKeys();
+    if (!keys) return v;
+    const enc = await encryptJsonPayload(
+      keys.encKey,
+      {
+        url: v.url,
+        domain: v.domain,
+        visitedAt: v.visitedAt,
+        referrerDomain: v.referrerDomain,
+        source: v.source,
+      },
+      buildRecordAad(6, 'visits', v.documentId),
+    );
+    return {
+      ...(v.id !== undefined ? { id: v.id } : {}),
+      documentId: v.documentId,
+      url: '',
+      domain: '',
+      visitedAt: 0,
+      source: 'captured',
+      enc,
+    };
+  }
+
+  async decodeVisit(row: VisitRecord): Promise<VisitRecord> {
+    const keys = this.requireUnlockedKeys();
+    if (!keys || !row.enc) return row;
+    const sec = await decryptJsonPayload<Pick<VisitRecord, 'url' | 'domain' | 'visitedAt' | 'referrerDomain' | 'source'>>(
+      keys.encKey,
+      row.enc,
+      buildRecordAad(6, 'visits', row.documentId),
+    );
+    return {
+      id: row.id,
+      documentId: row.documentId,
+      ...sec,
+    };
+  }
+
+  async encodeChunk(c: ChunkRecord): Promise<ChunkRecord> {
+    const keys = this.requireUnlockedKeys();
+    if (!keys) return c;
+    const enc = await encryptJsonPayload(
+      keys.encKey,
+      {
+        chunkIndex: c.chunkIndex,
+        text: c.text,
+        tokenCount: c.tokenCount,
+        charStart: c.charStart,
+        charEnd: c.charEnd,
+        heading: c.heading,
+        pageNumber: c.pageNumber,
+      },
+      buildRecordAad(6, 'chunks', c.id),
+    );
+    return {
+      id: c.id,
+      documentId: c.documentId,
+      chunkIndex: c.chunkIndex,
+      text: '',
+      tokenCount: 0,
+      charStart: 0,
+      charEnd: 0,
+      enc,
+    };
+  }
+
+  async decodeChunk(row: ChunkRecord): Promise<ChunkRecord> {
+    const keys = this.requireUnlockedKeys();
+    if (!keys || !row.enc) return row;
+    const sec = await decryptJsonPayload<
+      Pick<ChunkRecord, 'chunkIndex' | 'text' | 'tokenCount' | 'charStart' | 'charEnd' | 'heading' | 'pageNumber'>
+    >(keys.encKey, row.enc, buildRecordAad(6, 'chunks', row.id));
+    return {
+      id: row.id,
+      documentId: row.documentId,
+      ...sec,
+    };
+  }
+
+  async encodeEmbedding(emb: EmbeddingRecord): Promise<EmbeddingRecord> {
+    const keys = this.requireUnlockedKeys();
+    if (!keys) return emb;
+    const secret: SecretEmbeddingFields = {
+      model: emb.model,
+      dimensions: emb.dimensions,
+      vectorFormat: emb.vectorFormat,
+      qScale: emb.qScale,
+      vectorB64: toBase64(new Uint8Array(emb.vector)),
+      createdAt: emb.createdAt,
+    };
+    const enc = await encryptJsonPayload(
+      keys.encKey,
+      secret,
+      buildRecordAad(6, 'embeddings', emb.chunkId),
+    );
+    return {
+      chunkId: emb.chunkId,
+      documentId: emb.documentId,
+      model: 'vault',
+      dimensions: 0,
+      vector: new ArrayBuffer(0),
+      createdAt: 0,
+      enc,
+    };
+  }
+
+  async decodeEmbedding(row: EmbeddingRecord): Promise<EmbeddingRecord> {
+    const keys = this.requireUnlockedKeys();
+    if (!keys || !row.enc) return row;
+    const sec = await decryptJsonPayload<SecretEmbeddingFields>(
+      keys.encKey,
+      row.enc,
+      buildRecordAad(6, 'embeddings', row.chunkId),
+    );
+    const bytes = fromBase64(sec.vectorB64);
+    const ab = new ArrayBuffer(bytes.byteLength);
+    new Uint8Array(ab).set(bytes);
+    return {
+      chunkId: row.chunkId,
+      documentId: row.documentId,
+      model: sec.model,
+      dimensions: sec.dimensions,
+      vectorFormat: sec.vectorFormat,
+      qScale: sec.qScale,
+      vector: ab,
+      createdAt: sec.createdAt,
+    };
+  }
+
+  async encodeKeywordEntry(entry: KeywordIndexEntry): Promise<KeywordIndexEntry> {
+    const keys = this.requireUnlockedKeys();
+    if (!keys) return entry;
+    const blindedTerm = await hmacBlindToken(keys.idxKey, entry.term);
+    const enc = await encryptJsonPayload(
+      keys.encKey,
+      { tf: entry.tf, titleTf: entry.titleTf, docLength: entry.docLength },
+      buildRecordAad(6, 'keywordIndex', `${blindedTerm}:${entry.documentId}`),
+    );
+    return {
+      term: blindedTerm,
+      documentId: entry.documentId,
+      tf: 0,
+      titleTf: 0,
+      docLength: 0,
+      enc,
+    };
+  }
+
+  async decodeKeywordEntry(row: KeywordIndexEntry): Promise<KeywordIndexEntry> {
+    const keys = this.requireUnlockedKeys();
+    if (!keys || !row.enc) return row;
+    const sec = await decryptJsonPayload<{ tf: number; titleTf: number; docLength: number }>(
+      keys.encKey,
+      row.enc,
+      buildRecordAad(6, 'keywordIndex', `${row.term}:${row.documentId}`),
+    );
+    return {
+      term: row.term,
+      documentId: row.documentId,
+      ...sec,
+    };
+  }
+
+  async encodeCollection(col: CollectionRecord): Promise<CollectionRecord> {
+    const keys = this.requireUnlockedKeys();
+    if (!keys) return col;
+    const enc = await encryptJsonPayload(
+      keys.encKey,
+      {
+        name: col.name,
+        kind: col.kind,
+        keywords: col.keywords,
+        centroidB64: col.centroidVector ? toBase64(new Uint8Array(col.centroidVector)) : undefined,
+        centroidModel: col.centroidModel,
+        documentCount: col.documentCount,
+        createdAt: col.createdAt,
+        updatedAt: col.updatedAt,
+      },
+      buildRecordAad(6, 'collections', col.id),
+    );
+    return {
+      id: col.id,
+      name: '',
+      kind: col.kind,
+      keywords: [],
+      documentCount: col.documentCount,
+      createdAt: 0,
+      updatedAt: 0,
+      enc,
+    };
+  }
+
+  async decodeCollection(row: CollectionRecord): Promise<CollectionRecord> {
+    const keys = this.requireUnlockedKeys();
+    if (!keys || !row.enc) return row;
+    const sec = await decryptJsonPayload<{
+      name: string;
+      kind: 'manual' | 'auto';
+      keywords: string[];
+      centroidB64?: string;
+      centroidModel?: string;
+      documentCount: number;
+      createdAt: number;
+      updatedAt: number;
+    }>(keys.encKey, row.enc, buildRecordAad(6, 'collections', row.id));
+    let centroidVector: ArrayBuffer | undefined;
+    if (sec.centroidB64) {
+      const b = fromBase64(sec.centroidB64);
+      centroidVector = new ArrayBuffer(b.byteLength);
+      new Uint8Array(centroidVector).set(b);
+    }
+    return {
+      id: row.id,
+      name: sec.name,
+      kind: sec.kind,
+      keywords: sec.keywords,
+      centroidVector,
+      centroidModel: sec.centroidModel,
+      documentCount: sec.documentCount,
+      createdAt: sec.createdAt,
+      updatedAt: sec.updatedAt,
+    };
+  }
+
+  async encodeGraphEdge(edge: GraphEdgeRecord): Promise<GraphEdgeRecord> {
+    const keys = this.requireUnlockedKeys();
+    if (!keys) return edge;
+    const enc = await encryptJsonPayload(
+      keys.encKey,
+      {
+        weight: edge.weight,
+        reasons: edge.reasons,
+        sharedEntities: edge.sharedEntities,
+        similarity: edge.similarity,
+        modelId: edge.modelId,
+        updatedAt: edge.updatedAt,
+      },
+      buildRecordAad(6, 'graphEdges', edge.id),
+    );
+    return {
+      id: edge.id,
+      sourceDocId: edge.sourceDocId,
+      targetDocId: edge.targetDocId,
+      weight: 0,
+      reasons: [],
+      sharedEntities: [],
+      updatedAt: 0,
+      enc,
+    };
+  }
+
+  async decodeGraphEdge(row: GraphEdgeRecord): Promise<GraphEdgeRecord> {
+    const keys = this.requireUnlockedKeys();
+    if (!keys || !row.enc) return row;
+    const sec = await decryptJsonPayload<
+      Pick<GraphEdgeRecord, 'weight' | 'reasons' | 'sharedEntities' | 'similarity' | 'modelId' | 'updatedAt'>
+    >(keys.encKey, row.enc, buildRecordAad(6, 'graphEdges', row.id));
+    return {
+      id: row.id,
+      sourceDocId: row.sourceDocId,
+      targetDocId: row.targetDocId,
+      ...sec,
+    };
+  }
+
+  async encodeDocumentVersion(ver: DocumentVersionRecord): Promise<DocumentVersionRecord> {
+    const keys = this.requireUnlockedKeys();
+    if (!keys) return ver;
+    const enc = await encryptJsonPayload(
+      keys.encKey,
+      {
+        title: ver.title,
+        description: ver.description,
+        text: ver.text,
+        contentHash: ver.contentHash,
+        charCount: ver.charCount,
+        capturedAt: ver.capturedAt,
+      },
+      buildRecordAad(6, 'documentVersions', ver.id),
+    );
+    return {
+      id: ver.id,
+      documentId: ver.documentId,
+      title: '',
+      description: '',
+      text: '',
+      contentHash: '',
+      charCount: 0,
+      capturedAt: 0,
+      enc,
+    };
+  }
+
+  async decodeDocumentVersion(row: DocumentVersionRecord): Promise<DocumentVersionRecord> {
+    const keys = this.requireUnlockedKeys();
+    if (!keys || !row.enc) return row;
+    const sec = await decryptJsonPayload<
+      Pick<DocumentVersionRecord, 'title' | 'description' | 'text' | 'contentHash' | 'charCount' | 'capturedAt'>
+    >(keys.encKey, row.enc, buildRecordAad(6, 'documentVersions', row.id));
+    return {
+      id: row.id,
+      documentId: row.documentId,
+      ...sec,
+    };
+  }
+
+  async encodeBlockedDomain(rec: BlockedDomainRecord): Promise<BlockedDomainRecord> {
+    const keys = this.requireUnlockedKeys();
+    if (!keys) return rec;
+    const pk = rec.domain.startsWith('enc_')
+      ? rec.domain
+      : `enc_${(await hmacBlindToken(keys.idxKey, rec.domain)).slice(0, 24)}`;
+    const enc = await encryptJsonPayload(
+      keys.encKey,
+      { domain: rec.domain.replace(/^enc_/, ''), reason: rec.reason, addedAt: rec.addedAt },
+      buildRecordAad(6, 'blockedDomains', pk),
+    );
+    return {
+      domain: pk,
+      reason: 'user',
+      addedAt: 0,
+      enc,
+    };
+  }
+
+  async decodeBlockedDomain(row: BlockedDomainRecord): Promise<BlockedDomainRecord> {
+    const keys = this.requireUnlockedKeys();
+    if (!keys || !row.enc) return row;
+    return decryptJsonPayload<BlockedDomainRecord>(
+      keys.encKey,
+      row.enc,
+      buildRecordAad(6, 'blockedDomains', row.domain),
+    );
+  }
+
+  async encodeConversation(conv: ConversationRecord): Promise<ConversationRecord> {
+    const keys = this.requireUnlockedKeys();
+    if (!keys) return conv;
+    const enc = await encryptJsonPayload(
+      keys.encKey,
+      { title: conv.title, createdAt: conv.createdAt, updatedAt: conv.updatedAt },
+      buildRecordAad(6, 'conversations', conv.id),
+    );
+    return { id: conv.id, title: '', createdAt: 0, updatedAt: 0, enc };
+  }
+
+  async decodeConversation(row: ConversationRecord): Promise<ConversationRecord> {
+    const keys = this.requireUnlockedKeys();
+    if (!keys || !row.enc) return row;
+    const sec = await decryptJsonPayload<Pick<ConversationRecord, 'title' | 'createdAt' | 'updatedAt'>>(
+      keys.encKey,
+      row.enc,
+      buildRecordAad(6, 'conversations', row.id),
+    );
+    return { id: row.id, ...sec };
+  }
+
+  async encodeChatMessage(msg: ChatMessageRecord): Promise<ChatMessageRecord> {
+    const keys = this.requireUnlockedKeys();
+    if (!keys) return msg;
+    const enc = await encryptJsonPayload(
+      keys.encKey,
+      {
+        content: msg.content,
+        mode: msg.mode,
+        citations: msg.citations,
+        insufficientEvidence: msg.insufficientEvidence,
+        createdAt: msg.createdAt,
+      },
+      buildRecordAad(6, 'messages', msg.id),
+    );
+    return {
+      id: msg.id,
+      conversationId: msg.conversationId,
+      role: msg.role,
+      content: '',
+      mode: 'local_extractive',
+      citations: [],
+      createdAt: 0,
+      enc,
+    };
+  }
+
+  async decodeChatMessage(row: ChatMessageRecord): Promise<ChatMessageRecord> {
+    const keys = this.requireUnlockedKeys();
+    if (!keys || !row.enc) return row;
+    const sec = await decryptJsonPayload<
+      Pick<ChatMessageRecord, 'content' | 'mode' | 'citations' | 'insufficientEvidence' | 'createdAt'>
+    >(keys.encKey, row.enc, buildRecordAad(6, 'messages', row.id));
+    return {
+      id: row.id,
+      conversationId: row.conversationId,
+      role: row.role,
+      ...sec,
+    };
+  }
+
+  async encodeCollectionItem(item: CollectionItemRecord): Promise<CollectionItemRecord> {
+    const keys = this.requireUnlockedKeys();
+    if (!keys) return item;
+    const enc = await encryptJsonPayload(
+      keys.encKey,
+      {
+        assignmentSource: item.assignmentSource,
+        score: item.score,
+        addedAt: item.addedAt,
+      },
+      buildRecordAad(6, 'collectionItems', `${item.collectionId}:${item.documentId}`),
+    );
+    return {
+      collectionId: item.collectionId,
+      documentId: item.documentId,
+      assignmentSource: 'manual',
+      addedAt: 0,
+      enc,
+    };
+  }
+
+  async decodeCollectionItem(row: CollectionItemRecord): Promise<CollectionItemRecord> {
+    const keys = this.requireUnlockedKeys();
+    if (!keys || !row.enc) return row;
+    const sec = await decryptJsonPayload<Pick<CollectionItemRecord, 'assignmentSource' | 'score' | 'addedAt'>>(
+      keys.encKey,
+      row.enc,
+      buildRecordAad(6, 'collectionItems', `${row.collectionId}:${row.documentId}`),
+    );
+    return {
+      collectionId: row.collectionId,
+      documentId: row.documentId,
+      ...sec,
+    };
+  }
+
+  async encodeSettingsSensitive(s: RewindSettings): Promise<RewindSettings> {
+    const keys = this.requireUnlockedKeys();
+    if (!keys) return s;
+    const enc = await encryptJsonPayload(
+      keys.encKey,
+      {
+        perSiteDisabledDomains: s.perSiteDisabledDomains,
+        geminiApiKey: s.geminiApiKey,
+      },
+      buildRecordAad(6, 'settings', 'singleton'),
+    );
+    return {
+      ...s,
+      perSiteDisabledDomains: [],
+      geminiApiKey: undefined,
+      enc,
+    };
+  }
+
+  async decodeSettingsSensitive(row: RewindSettings): Promise<RewindSettings> {
+    if (!row.enc) return row;
+    if (!this.keys || this.cachedState !== 'unlocked') {
+      // Return safe non-sensitive UI settings even while locked so theme/onboarding/autoLock render cleanly
+      return {
+        ...row,
+        perSiteDisabledDomains: [],
+        geminiApiKey: undefined,
+      };
+    }
+    const sec = await decryptJsonPayload<{
+      perSiteDisabledDomains: string[];
+      geminiApiKey?: string;
+    }>(this.keys.encKey, row.enc, buildRecordAad(6, 'settings', 'singleton'));
+    return {
+      ...row,
+      perSiteDisabledDomains: sec.perSiteDisabledDomains ?? [],
+      geminiApiKey: sec.geminiApiKey,
+    };
+  }
+
+  // ---- Resumable Crash-Safe v5/v6 Migration & Disablement ----
+
+  async enableVaultWithMigration(
+    password: string,
+    options: {
+      iterations?: number;
+      includeRecoveryKey?: boolean;
+      maxBatchesBeforeAbortForTest?: number;
+    } = {},
+  ): Promise<{ status: VaultStatusPayload; recoveryKey?: string }> {
+    await this.syncStateFromDb();
+    if (this.cachedState !== 'unconfigured') {
+      throw new Error(`Vault cannot be enabled from state "${this.cachedState}".`);
+    }
+
+    // Check browser storage quota headroom before staging encryption (~20% temporary overhead margin)
+    if (typeof navigator !== 'undefined' && navigator.storage?.estimate) {
+      try {
+        const est = await navigator.storage.estimate();
+        if (
+          typeof est.quota === 'number' &&
+          typeof est.usage === 'number' &&
+          est.quota > 0 &&
+          est.quota - est.usage < 2 * 1024 * 1024
+        ) {
+          throw new Error('Insufficient browser storage quota remaining to safely migrate vault.');
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message.includes('Insufficient')) throw err;
+      }
+    }
+
+    const { header, keys, recoveryKeyFormatted } = await createVaultHeader(password, {
+      iterations: options.iterations,
+      includeRecoveryKey: options.includeRecoveryKey,
+    });
+
+    const totalDocs = await this.db.documents.count();
+    const now = Date.now();
+    await this.db.transaction('rw', [this.db.schemaMeta], async () => {
+      await this.db.schemaMeta.bulkPut([
+        { key: VAULT_META_HEADER, value: JSON.stringify(header), updatedAt: now },
+        { key: VAULT_META_STATE, value: 'migrating_encrypt', updatedAt: now },
+        {
+          key: VAULT_META_JOURNAL,
+          value: JSON.stringify({
+            target: 'encrypt',
+            stage: 'starting',
+            done: 0,
+            total: totalDocs,
+            startedAt: now,
+          } satisfies MigrationJournal),
+          updatedAt: now,
+        },
+      ]);
+    });
+
+    this.cachedState = 'migrating_encrypt';
+    this.hasRecoveryKey = Boolean(recoveryKeyFormatted);
+    this.keys = keys;
+    await this.runEncryptMigrationLoop(keys, options.maxBatchesBeforeAbortForTest);
+
+    return {
+      status: this.getStatus(),
+      recoveryKey: recoveryKeyFormatted,
+    };
+  }
+
+  async resumeEncryptMigration(password: string): Promise<VaultStatusPayload> {
+    const header = await this.readHeader();
+    const { keys } = await unwrapVaultWithPassword(header, password);
+    this.keys = keys;
+    await this.runEncryptMigrationLoop(keys);
+    return this.getStatus();
+  }
+
+  private async runEncryptMigrationLoop(
+    keys: DerivedVaultKeys,
+    maxBatchesForTest?: number,
+  ): Promise<void> {
+    const prevState = this.cachedState;
+    const prevKeys = this.keys;
+    this.keys = keys;
+    // Temporarily operate as unlocked during batch conversion helper calls
+    this.cachedState = 'unlocked';
+
+    const BATCH = 25;
+    let batchesExecuted = 0;
+
+    const updateJournal = async (stage: string, done: number, total: number) => {
+      this.migrationProgress = { done, total, stage };
+      await this.db.schemaMeta.put({
+        key: VAULT_META_JOURNAL,
+        value: JSON.stringify({
+          target: 'encrypt',
+          stage,
+          done,
+          total,
+          startedAt: Date.now(),
+        } satisfies MigrationJournal),
+        updatedAt: Date.now(),
+      });
+    };
+
+    try {
+      const totalDocs = await this.db.documents.count();
+
+      // 1. Documents (verify round-trip decrypt before committing plaintext wipe)
+      while (true) {
+        if (maxBatchesForTest !== undefined && batchesExecuted >= maxBatchesForTest) {
+          this.cachedState = 'migrating_encrypt';
+          return;
+        }
+        const rows = await this.db.documents.filter((d) => !d.enc).limit(BATCH).toArray();
+        if (rows.length === 0) break;
+
+        const encoded = await Promise.all(rows.map((r) => this.encodeDocument(r)));
+        for (let i = 0; i < encoded.length; i++) {
+          const check = await this.decodeDocument(encoded[i]!);
+          if (check.url !== rows[i]!.url || check.title !== rows[i]!.title) {
+            throw new Error('Vault encryption verification failed for documents batch.');
+          }
+        }
+        await this.db.documents.bulkPut(encoded);
+        batchesExecuted++;
+        const doneDocs = await this.db.documents.filter((d) => Boolean(d.enc)).count();
+        await updateJournal('documents', doneDocs, totalDocs);
+      }
+
+      // 2. Visits
+      while (true) {
+        const rows = await this.db.visits.filter((v) => !v.enc).limit(BATCH).toArray();
+        if (rows.length === 0) break;
+        const encoded = await Promise.all(rows.map((r) => this.encodeVisit(r)));
+        await this.db.visits.bulkPut(encoded);
+      }
+
+      // 3. Chunks
+      while (true) {
+        const rows = await this.db.chunks.filter((c) => !c.enc).limit(BATCH).toArray();
+        if (rows.length === 0) break;
+        const encoded = await Promise.all(rows.map((r) => this.encodeChunk(r)));
+        await this.db.chunks.bulkPut(encoded);
+      }
+
+      // 4. Embeddings
+      while (true) {
+        const rows = await this.db.embeddings.filter((e) => !e.enc).limit(BATCH).toArray();
+        if (rows.length === 0) break;
+        const encoded = await Promise.all(rows.map((r) => this.encodeEmbedding(r)));
+        await this.db.embeddings.bulkPut(encoded);
+      }
+
+      // 5. Keyword Index (replaces plaintext primary key [term+documentId] with blinded [hmac+documentId])
+      while (true) {
+        const rows = await this.db.keywordIndex.filter((k) => !k.enc).limit(BATCH).toArray();
+        if (rows.length === 0) break;
+        const encoded = await Promise.all(rows.map((r) => this.encodeKeywordEntry(r)));
+        const oldKeys = rows.map((r) => [r.term, r.documentId] as [string, string]);
+        await this.db.transaction('rw', [this.db.keywordIndex], async () => {
+          await this.db.keywordIndex.bulkDelete(oldKeys);
+          await this.db.keywordIndex.bulkPut(encoded);
+        });
+      }
+
+      // 6. Collections, CollectionItems, GraphEdges, DocumentVersions, Conversations, Messages, BlockedDomains, Settings
+      while (true) {
+        const rows = await this.db.collections.filter((c) => !c.enc).limit(BATCH).toArray();
+        if (rows.length === 0) break;
+        await this.db.collections.bulkPut(await Promise.all(rows.map((r) => this.encodeCollection(r))));
+      }
+      while (true) {
+        const rows = await this.db.collectionItems.filter((ci) => !ci.enc).limit(BATCH).toArray();
+        if (rows.length === 0) break;
+        await this.db.collectionItems.bulkPut(
+          await Promise.all(rows.map((r) => this.encodeCollectionItem(r))),
+        );
+      }
+      while (true) {
+        const rows = await this.db.graphEdges.filter((g) => !g.enc).limit(BATCH).toArray();
+        if (rows.length === 0) break;
+        await this.db.graphEdges.bulkPut(await Promise.all(rows.map((r) => this.encodeGraphEdge(r))));
+      }
+      while (true) {
+        const rows = await this.db.documentVersions.filter((dv) => !dv.enc).limit(BATCH).toArray();
+        if (rows.length === 0) break;
+        await this.db.documentVersions.bulkPut(
+          await Promise.all(rows.map((r) => this.encodeDocumentVersion(r))),
+        );
+      }
+      while (true) {
+        const rows = await this.db.conversations.filter((c) => !c.enc).limit(BATCH).toArray();
+        if (rows.length === 0) break;
+        await this.db.conversations.bulkPut(
+          await Promise.all(rows.map((r) => this.encodeConversation(r))),
+        );
+      }
+      while (true) {
+        const rows = await this.db.messages.filter((m) => !m.enc).limit(BATCH).toArray();
+        if (rows.length === 0) break;
+        await this.db.messages.bulkPut(await Promise.all(rows.map((r) => this.encodeChatMessage(r))));
+      }
+      while (true) {
+        const rows = await this.db.blockedDomains.filter((b) => !b.enc).limit(BATCH).toArray();
+        if (rows.length === 0) break;
+        const encoded = await Promise.all(rows.map((r) => this.encodeBlockedDomain(r)));
+        const oldPks = rows.map((r) => r.domain);
+        await this.db.transaction('rw', [this.db.blockedDomains], async () => {
+          await this.db.blockedDomains.bulkDelete(oldPks);
+          await this.db.blockedDomains.bulkPut(encoded);
+        });
+      }
+
+      const settingsRow = await this.db.settings.get('singleton');
+      if (settingsRow && !settingsRow.enc) {
+        await this.db.settings.put(await this.encodeSettingsSensitive(settingsRow));
+      }
+
+      // Final leakage gate BEFORE marking migration complete
+      const leaks = await this.inspectUnencryptedRecordsCount();
+      if (leaks > 0) {
+        throw new Error(`Migration verification detected ${leaks} unencrypted record(s).`);
+      }
+
+      await this.db.transaction('rw', [this.db.schemaMeta], async () => {
+        await this.db.schemaMeta.put({
+          key: VAULT_META_STATE,
+          value: 'enabled',
+          updatedAt: Date.now(),
+        });
+        await this.db.schemaMeta.delete(VAULT_META_JOURNAL);
+      });
+
+      this.cachedState = 'unlocked';
+      this.migrationProgress = undefined;
+      this.touchActivity();
+    } catch (err) {
+      this.cachedState = prevState === 'unconfigured' ? 'migrating_encrypt' : prevState;
+      if (!prevKeys) this.keys = keys;
+      throw err;
+    }
+  }
+
+  async resumeDecryptMigration(password: string): Promise<VaultStatusPayload> {
+    const header = await this.readHeader();
+    const { keys } = await unwrapVaultWithPassword(header, password);
+    return this.runDecryptMigrationLoop(keys);
+  }
+
+  async disableVaultAndDecrypt(password: string): Promise<VaultStatusPayload> {
+    await this.syncStateFromDb();
+    if (this.cachedState === 'unconfigured') return this.getStatus();
+    const header = await this.readHeader();
+    const { keys } = await unwrapVaultWithPassword(header, password);
+    await this.db.schemaMeta.put({
+      key: VAULT_META_STATE,
+      value: 'migrating_decrypt',
+      updatedAt: Date.now(),
+    });
+    return this.runDecryptMigrationLoop(keys);
+  }
+
+  private async runDecryptMigrationLoop(keys: DerivedVaultKeys): Promise<VaultStatusPayload> {
+    this.keys = keys;
+    this.cachedState = 'unlocked';
+
+    const BATCH = 25;
+
+    // 1. Documents + rebuild plaintext keywordIndex cleanly from decrypted docs
+    const encryptedDocs = await this.db.documents.filter((d) => Boolean(d.enc)).toArray();
+    for (let i = 0; i < encryptedDocs.length; i += BATCH) {
+      const slice = encryptedDocs.slice(i, i + BATCH);
+      const plainDocs = await Promise.all(slice.map((r) => this.decodeDocument(r)));
+      const newKwRows: KeywordIndexEntry[] = [];
+      for (const doc of plainDocs) {
+        const titleCounts = countTermFrequencies(tokenizeText(doc.title));
+        const bodyCounts = countTermFrequencies(
+          tokenizeText(`${doc.description}\n${doc.text}\n${doc.domain}`),
+        );
+        const totalLength = Math.max(
+          1,
+          Array.from(bodyCounts.values()).reduce((s, c) => s + c, 0) +
+            Array.from(titleCounts.values()).reduce((s, c) => s + c, 0),
+        );
+        for (const term of new Set([...titleCounts.keys(), ...bodyCounts.keys()])) {
+          newKwRows.push({
+            term,
+            documentId: doc.id,
+            tf: bodyCounts.get(term) ?? 0,
+            titleTf: titleCounts.get(term) ?? 0,
+            docLength: totalLength,
+          });
+        }
+      }
+      await this.db.transaction('rw', [this.db.documents, this.db.keywordIndex], async () => {
+        await this.db.documents.bulkPut(plainDocs);
+        for (const doc of plainDocs) {
+          await this.db.keywordIndex.where('documentId').equals(doc.id).delete();
+        }
+        if (newKwRows.length > 0) await this.db.keywordIndex.bulkPut(newKwRows);
+      });
+    }
+
+    // Remaining encrypted keywordIndex entries if any
+    const leftKw = await this.db.keywordIndex.filter((k) => Boolean(k.enc)).primaryKeys();
+    if (leftKw.length > 0) await this.db.keywordIndex.bulkDelete(leftKw);
+
+    while (true) {
+      const rows = await this.db.visits.filter((r) => Boolean(r.enc)).limit(BATCH).toArray();
+      if (rows.length === 0) break;
+      await this.db.visits.bulkPut(await Promise.all(rows.map((r) => this.decodeVisit(r))));
+    }
+    while (true) {
+      const rows = await this.db.chunks.filter((r) => Boolean(r.enc)).limit(BATCH).toArray();
+      if (rows.length === 0) break;
+      await this.db.chunks.bulkPut(await Promise.all(rows.map((r) => this.decodeChunk(r))));
+    }
+    while (true) {
+      const rows = await this.db.embeddings.filter((r) => Boolean(r.enc)).limit(BATCH).toArray();
+      if (rows.length === 0) break;
+      await this.db.embeddings.bulkPut(await Promise.all(rows.map((r) => this.decodeEmbedding(r))));
+    }
+    while (true) {
+      const rows = await this.db.collections.filter((r) => Boolean(r.enc)).limit(BATCH).toArray();
+      if (rows.length === 0) break;
+      await this.db.collections.bulkPut(await Promise.all(rows.map((r) => this.decodeCollection(r))));
+    }
+    while (true) {
+      const rows = await this.db.collectionItems.filter((r) => Boolean(r.enc)).limit(BATCH).toArray();
+      if (rows.length === 0) break;
+      await this.db.collectionItems.bulkPut(
+        await Promise.all(rows.map((r) => this.decodeCollectionItem(r))),
+      );
+    }
+    while (true) {
+      const rows = await this.db.graphEdges.filter((r) => Boolean(r.enc)).limit(BATCH).toArray();
+      if (rows.length === 0) break;
+      await this.db.graphEdges.bulkPut(await Promise.all(rows.map((r) => this.decodeGraphEdge(r))));
+    }
+    while (true) {
+      const rows = await this.db.documentVersions.filter((r) => Boolean(r.enc)).limit(BATCH).toArray();
+      if (rows.length === 0) break;
+      await this.db.documentVersions.bulkPut(
+        await Promise.all(rows.map((r) => this.decodeDocumentVersion(r))),
+      );
+    }
+    while (true) {
+      const rows = await this.db.conversations.filter((r) => Boolean(r.enc)).limit(BATCH).toArray();
+      if (rows.length === 0) break;
+      await this.db.conversations.bulkPut(
+        await Promise.all(rows.map((r) => this.decodeConversation(r))),
+      );
+    }
+    while (true) {
+      const rows = await this.db.messages.filter((r) => Boolean(r.enc)).limit(BATCH).toArray();
+      if (rows.length === 0) break;
+      await this.db.messages.bulkPut(await Promise.all(rows.map((r) => this.decodeChatMessage(r))));
+    }
+    while (true) {
+      const rows = await this.db.blockedDomains.filter((r) => Boolean(r.enc)).limit(BATCH).toArray();
+      if (rows.length === 0) break;
+      const decoded = await Promise.all(rows.map((r) => this.decodeBlockedDomain(r)));
+      const oldPks = rows.map((r) => r.domain);
+      await this.db.transaction('rw', [this.db.blockedDomains], async () => {
+        await this.db.blockedDomains.bulkDelete(oldPks);
+        await this.db.blockedDomains.bulkPut(decoded);
+      });
+    }
+
+    const sRow = await this.db.settings.get('singleton');
+    if (sRow?.enc) {
+      const decodedS = await this.decodeSettingsSensitive(sRow);
+      delete decodedS.enc;
+      await this.db.settings.put(decodedS);
+    }
+
+    await this.db.transaction('rw', [this.db.schemaMeta], async () => {
+      await this.db.schemaMeta.delete(VAULT_META_STATE);
+      await this.db.schemaMeta.delete(VAULT_META_HEADER);
+      await this.db.schemaMeta.delete(VAULT_META_JOURNAL);
+    });
+
+    this.keys = null;
+    this.cachedState = 'unconfigured';
+    this.hasRecoveryKey = false;
+    this.migrationProgress = undefined;
+    return this.getStatus();
+  }
+
+  async inspectUnencryptedRecordsCount(): Promise<number> {
+    const counts = await Promise.all([
+      this.db.documents.filter((r) => !r.enc || r.text.length > 0 || r.url.length > 0).count(),
+      this.db.visits.filter((r) => !r.enc || r.url.length > 0 || r.visitedAt > 0).count(),
+      this.db.chunks.filter((r) => !r.enc || r.text.length > 0).count(),
+      this.db.embeddings.filter((r) => !r.enc || r.vector.byteLength > 0).count(),
+      this.db.keywordIndex.filter((r) => !r.enc || r.tf > 0 || r.docLength > 0).count(),
+      this.db.collections.filter((r) => !r.enc || r.name.length > 0).count(),
+      this.db.collectionItems.filter((r) => !r.enc).count(),
+      this.db.graphEdges.filter((r) => !r.enc || r.reasons.length > 0).count(),
+      this.db.documentVersions.filter((r) => !r.enc || r.text.length > 0).count(),
+      this.db.blockedDomains.filter((r) => !r.enc || !r.domain.startsWith('enc_')).count(),
+      this.db.conversations.filter((r) => !r.enc || r.title.length > 0).count(),
+      this.db.messages.filter((r) => !r.enc || r.content.length > 0).count(),
+    ]);
+    return counts.reduce((s, c) => s + c, 0);
+  }
+}
+
+export { encryptBytes, decryptBytes };
+export type { EncryptedEnvelope };

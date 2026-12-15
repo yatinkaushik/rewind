@@ -1,4 +1,5 @@
 import type { RewindDatabase } from '@/db/schema';
+import { VaultLockedError, type VaultManager } from '@/db/vault-manager';
 
 export interface VectorSearchHit {
   documentId: string;
@@ -62,14 +63,26 @@ export class VectorIndexCache {
     this.entries = null;
   }
 
-  async getAll(db: RewindDatabase): Promise<{ entries: CachedVectorEntry[]; dimensions: number }> {
+  async getAll(
+    db: RewindDatabase,
+    vault?: VaultManager,
+  ): Promise<{ entries: CachedVectorEntry[]; dimensions: number }> {
+    if (vault) {
+      await vault.ensureSynced();
+      vault.assertReadable();
+    }
     if (this.entries) {
       return { entries: this.entries, dimensions: this.dimensions };
     }
     const rows = await db.embeddings.limit(this.maxVectors).toArray();
     const loaded: CachedVectorEntry[] = [];
     let dims = 0;
-    for (const row of rows) {
+    for (const rawRow of rows) {
+      let row = rawRow;
+      if (row.enc) {
+        if (!vault) throw new VaultLockedError();
+        row = await vault.decodeEmbedding(row);
+      }
       const vec = new Float32Array(row.vector);
       if (vec.length === 0) continue;
       if (dims === 0) dims = vec.length;
@@ -94,19 +107,33 @@ export async function searchSemanticVectors(
     cache?: VectorIndexCache;
     minScore?: number;
     modelId?: string;
+    vault?: VaultManager;
   } = {},
 ): Promise<VectorSearchHit[]> {
+  if (options.vault) {
+    await options.vault.ensureSynced();
+    options.vault.assertReadable();
+  }
   const normalizedQuery = normalizeVector(queryVector);
   const minScore = options.minScore ?? 0.05;
 
   const entries = options.cache
-    ? (await options.cache.getAll(db)).entries
-    : (await db.embeddings.toArray()).map((row) => ({
-        chunkId: row.chunkId,
-        documentId: row.documentId,
-        model: row.model,
-        vector: new Float32Array(row.vector),
-      }));
+    ? (await options.cache.getAll(db, options.vault)).entries
+    : await Promise.all(
+        (await db.embeddings.toArray()).map(async (rawRow) => {
+          let row = rawRow;
+          if (row.enc) {
+            if (!options.vault) throw new VaultLockedError();
+            row = await options.vault.decodeEmbedding(row);
+          }
+          return {
+            chunkId: row.chunkId,
+            documentId: row.documentId,
+            model: row.model,
+            vector: new Float32Array(row.vector),
+          };
+        }),
+      );
 
   // Aggregate best-matching chunk per document (MaxP aggregation)
   const bestByDoc = new Map<string, VectorSearchHit>();

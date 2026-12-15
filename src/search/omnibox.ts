@@ -1,4 +1,5 @@
 import type { RewindDatabase } from '@/db/schema';
+import type { VaultManager } from '@/db/vault-manager';
 import { isSafeHttpUrl } from '@/lib/url-guard';
 import { executeHybridSearch } from './hybrid-search';
 
@@ -28,12 +29,17 @@ export async function buildOmniboxSuggestions(
   db: RewindDatabase,
   rawInput: string,
   limit = 6,
+  vault?: VaultManager,
 ): Promise<OmniboxSuggestion[]> {
+  if (vault) {
+    await vault.ensureSynced();
+    if (vault.isLockedOrMigrating()) return [];
+  }
   const query = rawInput.trim();
   if (!query) return [];
 
   const boundedLimit = Math.max(1, Math.min(6, limit));
-  const res = await executeHybridSearch(db, query, { limit: boundedLimit * 2 });
+  const res = await executeHybridSearch(db, query, { limit: boundedLimit * 2, vault });
   const suggestions: OmniboxSuggestion[] = [];
   const seenUrls = new Set<string>();
 
@@ -66,14 +72,21 @@ export async function resolveOmniboxTargetUrl(
   db: RewindDatabase,
   rawText: string,
   fallbackSearchPageBaseUrl: string,
+  vault?: VaultManager,
 ): Promise<string> {
+  if (vault) {
+    await vault.ensureSynced();
+    if (vault.isLockedOrMigrating()) {
+      return fallbackSearchPageBaseUrl;
+    }
+  }
   const trimmed = rawText.trim();
   if (isSafeHttpUrl(trimmed)) {
     return trimmed;
   }
 
   if (trimmed.length > 0) {
-    const res = await executeHybridSearch(db, trimmed, { limit: 3 });
+    const res = await executeHybridSearch(db, trimmed, { limit: 3, vault });
     const firstSafe = res.results.find((r) => isSafeHttpUrl(r.document.url));
     if (firstSafe) {
       return firstSafe.document.url;
