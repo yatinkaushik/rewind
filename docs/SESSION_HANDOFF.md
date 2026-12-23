@@ -1,6 +1,6 @@
-# Rewind Session Handoff (`v0.7.0-rc`)
+# Rewind Session Handoff (`v0.7.0-rc.1`)
 
-**Version:** `v0.7.0` (`package.json` & `wxt.config.ts`)
+**Version:** `v0.7.0-rc.1` (Git tag `v0.7.0` preserved at `2dd7c63`; manifest/package version `0.7.0`)
 **Branch:** `main`
 **Dexie Schema:** `v6`
 
@@ -13,10 +13,10 @@
 - `[verified]` **P1.3 & P1.4 — Held-Out Search Evaluation & Multi-Chunk Resource Optimization:** Added 22 unseen held-out queries + 4 zero-result traps (`benchmarks/run-heldout-eval.mjs`), raising `multilingual-e5-small` `minSemanticScore` (`0.72 -> 0.81`) to cut unrelated false positives (`100% -> 0.0%`) while improving held-out R@1 (`68.2% -> 81.8%`), R@5 (`90.9%`), and nDCG@5 (`0.866`) with zero regression on 34 primary multilingual queries (`100.0%` R@5); added cross-domain long-title near-dup collapse and `.anyOf()` `disableVaultAndDecrypt` optimization (`-33.7%` latency at `5k`).
 - `[verified]` **P2.1 & P2.2 — UI/A11y Audit & Cross-Browser Matrix:** `0 px` horizontal overflow across `320/360/400/500 px`, dark/light themes, Hindi rendering, Tab `:focus-visible`, zero lock-screen memory leak, and automated Edge `Edg/159` + Brave E2E verification (`benchmarks/cross-browser-verify.mjs`). Branded Chrome `--load-extension` blocked natively; manual Chrome checklist in [docs/BROWSER_COMPATIBILITY.md](BROWSER_COMPATIBILITY.md).
 
-## Final `v0.7.0` Release Gates
+## Final `v0.7.0-rc.1` Release Gates (Verified 2026-12-23)
 - `pnpm typecheck`: `0` errors
-- `pnpm test`: `19/19` files, `76/76` tests passed (`3.29 s`)
+- `pnpm test`: `19/19` files, `76/76` tests passed (`6.67 s`)
 - `pnpm build`: `.output/chrome-mv3/` built (`30.11 MB`, `background.js` `264.62 kB`)
-- `pnpm test:e2e`: `3/3` Playwright Chromium E2E specs passed (`52.5 s`, real MiniLM offline `externalRequestsCount: 0`)
+- `pnpm test:e2e`: `3/3` Playwright Chromium E2E specs passed (`54.7 s`, real MiniLM offline `externalRequestsCount: 0`)
 - `pnpm audit --prod`: `No known vulnerabilities found`
-- `pnpm zip`: `.output/rewind-extension-0.7.0-chrome.zip` (`7,591,635` bytes / `7.59 MB`, SHA-256 `8408CCDEC50A9EDF4C7D0F3C3EE503A3D2CFCAECCEB8D4E44619F76B859A4A64`)
+- `pnpm zip`: `.output/rewind-extension-0.7.0-chrome.zip` (`7,591,645` bytes / `7.59 MB`, SHA-256 `72a95df62f47be66ee4fe857e4fdb80b976ec5c53ab9ae5993d405c1e2521f68`)

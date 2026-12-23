@@ -11,5 +11,15 @@ playwright-report/
 .env.*
 !.env.example
 *.local
+*.log
+*.db
+*.sqlite
+*.sqlite3
+*.zip
+*.rwvault
+*.rwbackup
+.cache/
+.vscode/
+.idea/
 .DS_Store
 Thumbs.db

@@ -6,21 +6,63 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   verify:
+    name: Typecheck, Test, Build & E2E
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
         with:
           version: 10
-      - uses: actions/setup-node@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
         with:
           node-version: 24
           cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm typecheck
-      - run: pnpm test
-      - run: pnpm build
-      - run: pnpm exec playwright install chromium
-      - run: pnpm test:e2e
+
+      - name: Install dependencies (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+
+      - name: Production dependency security audit
+        run: pnpm audit --prod
+
+      - name: Strict TypeScript check
+        run: pnpm typecheck
+
+      - name: Unit, integration, stress & security tests
+        run: pnpm test
+
+      - name: Build MV3 production extension
+        run: pnpm build
+
+      - name: Package extension ZIP artifact
+        run: pnpm zip
+
+      - name: Install Playwright Chromium browser & system deps
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Run Playwright E2E extension tests
+        run: xvfb-run --auto-servernum -- pnpm test:e2e
+
+      - name: Upload built extension ZIP artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rewind-extension-chrome-mv3
+          path: .output/rewind-extension-*.zip
+          if-no-files-found: error
+          retention-days: 14

@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0-rc.1] - 2026-12-23
+### Public Repository, CI & Release Hygiene
+- **Repository Documentation & Legal:** Added [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), expanded [README.md](README.md) with problem statement, Mermaid architecture, retrieval/privacy/encryption breakdown, synthetic screenshots, browser compatibility matrix, honest limitations, and maintainer contact details.
+- **GitHub Actions CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)):** Least-privilege `contents: read` workflow running `pnpm audit --prod`, `pnpm typecheck`, `pnpm test`, `pnpm build`, `pnpm zip`, Playwright Chromium `--with-deps` + `xvfb-run` E2E tests, and `.zip` artifact retention.
+- **`.gitignore` Hardening:** Added explicit exclusions for local DB artifacts (`*.db`, `*.sqlite*`), `.rwvault`/`.rwbackup` dumps, `*.log`, `*.zip`, `.cache/`, `.vscode/`, and `.idea/`.
+- **Release Package (`v0.7.0-rc.1`):** `.output/rewind-extension-0.7.0-chrome.zip` (`7,591,645` bytes / `7.59 MB`), SHA-256 `72a95df62f47be66ee4fe857e4fdb80b976ec5c53ab9ae5993d405c1e2521f68`. (Preserved existing `v0.7.0` tag untouched at `2dd7c63`.)
+
 ## [0.7.0] - 2026-12-15
 ### Security Hardening & Adversarial Vault Review (`docs/VAULT_SECURITY_REVIEW.md`)
 - **Lock-Epoch Concurrency & IPC Guards (`VSR-001`, `VSR-002`):** Added monotonic `VaultManager.lockEpoch` checked across async `SEARCH_MEMORIES`, `ASK_AI` (plus `AbortController` bound to `onLock()`), `EXPORT_DATA`, `EXPORT_ENCRYPTED_BACKUP`, `RESTORE_ENCRYPTED_BACKUP`, `INDEX_PDF_DOCUMENT`, `DurableIndexingQueue`, and `restorePortableBackup` batches. Added Zustand `vaultEpoch` tracking in `useRewindStore` so stale runtime responses never repopulate cleared UI state after lock.
