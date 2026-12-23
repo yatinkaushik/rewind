@@ -64,5 +64,6 @@ jobs:
         with:
           name: rewind-extension-chrome-mv3
           path: .output/rewind-extension-*.zip
+          include-hidden-files: true
           if-no-files-found: error
           retention-days: 14
