@@ -136,30 +136,103 @@ export default defineBackground(() => {
     }
   }
 
+  function broadcastModelStatus(status: ModelStatus = modelStatus): void {
+    chrome.runtime
+      .sendMessage({
+        type: 'OFFSCREEN_MODEL_STATUS',
+        status,
+      })
+      .catch(() => {
+        // UI pane may be closed
+      });
+  }
+
+  let diagnosticsBroadcastRunning = false;
+  async function broadcastIndexingDiagnostics(forceQueueRunning?: boolean): Promise<void> {
+    if (diagnosticsBroadcastRunning) return;
+    diagnosticsBroadcastRunning = true;
+    try {
+      const diagnostics = await repo.getIndexingDiagnostics(
+        forceQueueRunning ?? queue.isDraining(),
+      );
+      chrome.runtime
+        .sendMessage({
+          type: 'INDEXING_STATUS_BROADCAST',
+          diagnostics,
+        })
+        .catch(() => {
+          // UI pane may be closed
+        });
+    } catch {
+      // Ignore broadcast errors when DB is initializing or closed
+    } finally {
+      diagnosticsBroadcastRunning = false;
+    }
+  }
+
+  async function syncModelStatusFromOffscreen(): Promise<ModelStatus> {
+    if (!chrome.offscreen || !chrome.runtime?.getContexts) {
+      return modelStatus;
+    }
+    try {
+      const contexts = await chrome.runtime.getContexts({
+        contextTypes: [chrome.runtime.ContextType.OFFSCREEN_DOCUMENT],
+      });
+      if (contexts.length === 0) return modelStatus;
+
+      const res = (await chrome.runtime.sendMessage({
+        type: 'OFFSCREEN_GET_STATUS',
+      })) as RuntimeResponse<ModelStatus> | undefined;
+      if (res?.ok && res.data) {
+        modelStatus = res.data;
+      }
+    } catch {
+      // Offscreen listener may not be ready yet; keep existing status
+    }
+    return modelStatus;
+  }
+
+  const MAX_IPC_EMBED_BATCH = 16;
+
   async function embedTextsViaOffscreen(
     texts: string[],
     modelId = DEFAULT_EMBEDDING_MODEL,
     role: 'query' | 'passage' = 'passage',
   ): Promise<{ model: string; vectors: Float32Array[] }> {
+    if (texts.length === 0) {
+      return { model: modelId, vectors: [] };
+    }
     const ok = await ensureOffscreenDocument();
     if (!ok) {
       throw new Error('Offscreen inference context is unavailable in this browser.');
     }
 
-    const res = (await chrome.runtime.sendMessage({
-      type: 'OFFSCREEN_EMBED_TEXTS',
-      texts,
-      modelId,
-      role,
-    })) as RuntimeResponse<{ model: string; vectors: number[][] }> | undefined;
+    const allVectors: Float32Array[] = [];
+    let resolvedModel = modelId;
 
-    if (!res?.ok || !res.data) {
-      throw new Error(res?.error ?? 'Failed to generate embeddings in offscreen document.');
+    // Split large documents (e.g., 93-chunk Wikipedia pages) into <= 16-chunk IPC batches
+    // so validateRuntimeRequest's 64-text payload cap is never exceeded.
+    for (let offset = 0; offset < texts.length; offset += MAX_IPC_EMBED_BATCH) {
+      const batch = texts.slice(offset, offset + MAX_IPC_EMBED_BATCH);
+      const res = (await chrome.runtime.sendMessage({
+        type: 'OFFSCREEN_EMBED_TEXTS',
+        texts: batch,
+        modelId,
+        role,
+      })) as RuntimeResponse<{ model: string; vectors: number[][] }> | undefined;
+
+      if (!res?.ok || !res.data) {
+        throw new Error(res?.error ?? 'Failed to generate embeddings in offscreen document.');
+      }
+      resolvedModel = res.data.model || resolvedModel;
+      for (const arr of res.data.vectors) {
+        allVectors.push(new Float32Array(arr));
+      }
     }
 
     return {
-      model: res.data.model,
-      vectors: res.data.vectors.map((arr) => new Float32Array(arr)),
+      model: resolvedModel,
+      vectors: allVectors,
     };
   }
 
@@ -176,6 +249,52 @@ export default defineBackground(() => {
     { concurrency: 1, staleLockMs: 45_000, baseBackoffMs: 2_500 },
   );
 
+  let activeDrainPromise: Promise<{ processed: number; succeeded: number; failed: number }> | null =
+    null;
+
+  async function drainEmbeddingQueue(options: {
+    sliceSize?: number;
+    maxSlices?: number;
+  } = {}): Promise<{ processed: number; succeeded: number; failed: number }> {
+    if (activeDrainPromise) return activeDrainPromise;
+
+    const sliceSize = options.sliceSize ?? 3;
+    const maxSlices = options.maxSlices ?? 60;
+
+    activeDrainPromise = (async () => {
+      let processed = 0;
+      let succeeded = 0;
+      let failed = 0;
+
+      for (let i = 0; i < maxSlices; i++) {
+        if (repo.vault.isLockedOrMigrating()) break;
+        const res = await queue.processAvailableJobs(sliceSize);
+        processed += res.processed;
+        succeeded += res.succeeded;
+        failed += res.failed;
+        if (res.processed > 0) {
+          void broadcastIndexingDiagnostics(res.processed === sliceSize);
+        }
+        if (res.processed === 0) break;
+
+        const now = Date.now();
+        const remainingReady = await db.indexingJobs
+          .where('status')
+          .equals('queued')
+          .and((j) => j.nextRunAt <= now)
+          .count();
+        if (remainingReady === 0) break;
+      }
+      await syncModelStatusFromOffscreen();
+      void broadcastIndexingDiagnostics(false);
+      return { processed, succeeded, failed };
+    })().finally(() => {
+      activeDrainPromise = null;
+    });
+
+    return activeDrainPromise;
+  }
+
   async function initExtension(): Promise<void> {
     await repo.init();
     if (chrome.sidePanel?.setPanelBehavior) {
@@ -187,7 +306,13 @@ export default defineBackground(() => {
       chrome.alarms.create('rewind-queue-tick', { periodInMinutes: 1 });
       chrome.alarms.create('rewind-retention-tick', { periodInMinutes: 360 });
     }
-    await queue.processAvailableJobs(10);
+    if (!repo.vault.isLockedOrMigrating()) {
+      await repo.enqueueMissingEmbeddings({
+        retryFailed: true,
+        retryRecoverableOnly: true,
+      });
+      void drainEmbeddingQueue();
+    }
   }
 
   chrome.runtime.onInstalled.addListener((details) => {
@@ -213,7 +338,8 @@ export default defineBackground(() => {
           await repo.init();
           repo.vault.checkInactivityLock();
           if (!repo.vault.isLockedOrMigrating()) {
-            await queue.processAvailableJobs(15);
+            await repo.enqueueMissingEmbeddings({ retryFailed: false });
+            await drainEmbeddingQueue();
           }
         })();
       } else if (alarm.name === 'rewind-retention-tick') {
@@ -291,7 +417,9 @@ export default defineBackground(() => {
       raw &&
       typeof raw === 'object' &&
       (raw.type === 'OFFSCREEN_INIT_EMBEDDER' ||
+        raw.type === 'OFFSCREEN_GET_STATUS' ||
         raw.type === 'OFFSCREEN_EMBED_TEXTS' ||
+        raw.type === 'INDEXING_STATUS_BROADCAST' ||
         raw.type === 'VAULT_STATUS_BROADCAST')
     ) {
       return false;
@@ -342,7 +470,10 @@ export default defineBackground(() => {
                 : await repo.vault.unlock(req.password);
             invalidateSearchCaches();
             broadcastVaultStatus();
-            void queue.processAvailableJobs(10);
+            void repo
+              .enqueueMissingEmbeddings({ retryFailed: false })
+              .then(() => drainEmbeddingQueue())
+              .catch(() => undefined);
             sendResponse({ ok: true, data: status } satisfies RuntimeResponse);
             return;
           }
@@ -424,7 +555,7 @@ export default defineBackground(() => {
               return;
             }
             invalidateSearchCaches();
-            void queue.processAvailableJobs(20);
+            void drainEmbeddingQueue();
             sendResponse({ ok: true, data: result } satisfies RuntimeResponse);
             return;
           }
@@ -444,7 +575,7 @@ export default defineBackground(() => {
               vault: repo.vault,
             });
             invalidateSearchCaches();
-            void queue.processAvailableJobs(20);
+            void drainEmbeddingQueue();
             sendResponse({ ok: true, data: result } satisfies RuntimeResponse);
             return;
           }
@@ -456,6 +587,7 @@ export default defineBackground(() => {
           }
 
           case 'GET_MODEL_STATUS': {
+            await syncModelStatusFromOffscreen();
             sendResponse({ ok: true, data: modelStatus } satisfies RuntimeResponse);
             return;
           }
@@ -471,6 +603,7 @@ export default defineBackground(() => {
                 progress: 0,
                 message: 'Offscreen context unavailable; keyword search active.',
               };
+              broadcastModelStatus(modelStatus);
               sendResponse({ ok: true, data: modelStatus } satisfies RuntimeResponse);
               return;
             }
@@ -490,7 +623,14 @@ export default defineBackground(() => {
                 lastError: res?.error,
               };
             }
-            void queue.processAvailableJobs(15);
+            broadcastModelStatus(modelStatus);
+            if (modelStatus.state === 'ready' && !repo.vault.isLockedOrMigrating()) {
+              await repo.enqueueMissingEmbeddings({
+                retryFailed: true,
+                retryRecoverableOnly: true,
+              });
+              void drainEmbeddingQueue();
+            }
             sendResponse({ ok: true, data: modelStatus } satisfies RuntimeResponse);
             return;
           }
@@ -517,7 +657,9 @@ export default defineBackground(() => {
                 };
               }
             }
-            void queue.processAvailableJobs(20);
+            invalidateSearchCaches();
+            broadcastModelStatus(modelStatus);
+            void drainEmbeddingQueue();
             const updatedSettings = await repo.getSettings();
             const effectiveKey = await resolveEffectiveGeminiKey(updatedSettings);
             sendResponse({
@@ -654,6 +796,22 @@ export default defineBackground(() => {
             return;
           }
 
+          case 'COUNT_DOMAIN_MEMORIES': {
+            const counts = await repo.countDomainDocuments(req.domain);
+            sendResponse({ ok: true, data: counts } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'DELETE_DOMAIN_MEMORIES': {
+            const result = await repo.deleteDomainCascade(req.domain);
+            if (result.deletedDocuments > 0) {
+              invalidateSearchCaches();
+              void broadcastIndexingDiagnostics();
+            }
+            sendResponse({ ok: true, data: result } satisfies RuntimeResponse);
+            return;
+          }
+
           case 'CAPTURE_PAGE': {
             // Never capture incognito tabs or while encrypted vault is locked/migrating
             if (sender.tab?.incognito) {
@@ -707,7 +865,7 @@ export default defineBackground(() => {
 
             invalidateSearchCaches();
             // Trigger background embedding asynchronously without blocking content script response
-            void queue.processAvailableJobs(5);
+            void drainEmbeddingQueue();
             sendResponse({ ok: true, data: { skipped: false, ...upsertResult } } satisfies RuntimeResponse);
             return;
           }
@@ -750,7 +908,7 @@ export default defineBackground(() => {
               originalCharCount: p.originalCharCount,
             });
             invalidateSearchCaches();
-            void queue.processAvailableJobs(5);
+            void drainEmbeddingQueue();
             sendResponse({ ok: true, data: upsertResult } satisfies RuntimeResponse);
             return;
           }
@@ -768,6 +926,7 @@ export default defineBackground(() => {
               vault: repo.vault,
               embedQuery: async (query) => {
                 // Only attempt semantic query embedding if embeddings exist or model is ready
+                await syncModelStatusFromOffscreen();
                 const embeddingCount = await db.embeddings.count();
                 if (embeddingCount === 0 && modelStatus.state !== 'ready') return null;
                 try {
@@ -831,9 +990,60 @@ export default defineBackground(() => {
             return;
           }
 
+          case 'GET_INDEXING_DIAGNOSTICS': {
+            const diagnostics = await repo.getIndexingDiagnostics(
+              Boolean(activeDrainPromise) || queue.isDraining(),
+            );
+            sendResponse({ ok: true, data: diagnostics } satisfies RuntimeResponse);
+            return;
+          }
+
+          case 'REPAIR_SEMANTIC_INDEX': {
+            repo.vault.assertReadable();
+            invalidateSearchCaches();
+            const settings = await repo.getSettings();
+            const hasOffscreen = await ensureOffscreenDocument();
+            if (hasOffscreen) {
+              const initRes = (await chrome.runtime.sendMessage({
+                type: 'OFFSCREEN_INIT_EMBEDDER',
+                modelId: settings.embeddingModel,
+              })) as RuntimeResponse<ModelStatus> | undefined;
+              if (initRes?.ok && initRes.data) {
+                modelStatus = initRes.data;
+              }
+            }
+            broadcastModelStatus(modelStatus);
+
+            if (!queue.isDraining()) {
+              await queue.recoverInterruptedJobs(Date.now() + 120_000);
+            }
+            const enqueueResult = await repo.enqueueMissingEmbeddings({
+              retryFailed: true,
+              retryRecoverableOnly: false,
+            });
+            const drainPromise = drainEmbeddingQueue();
+            // Wait briefly for small repairs to finish inline; large libraries continue in background with live broadcasts
+            await Promise.race([
+              drainPromise,
+              new Promise((resolve) => setTimeout(resolve, 400)),
+            ]);
+            const diagnostics = await repo.getIndexingDiagnostics(
+              Boolean(activeDrainPromise) || queue.isDraining(),
+            );
+            sendResponse({
+              ok: true,
+              data: {
+                enqueueResult,
+                diagnostics,
+              },
+            } satisfies RuntimeResponse);
+            return;
+          }
+
           case 'TRIGGER_QUEUE_PROCESSING': {
             invalidateSearchCaches();
-            const result = await queue.processAvailableJobs(20);
+            await repo.enqueueMissingEmbeddings({ retryFailed: false });
+            const result = await drainEmbeddingQueue();
             sendResponse({ ok: true, data: result } satisfies RuntimeResponse);
             return;
           }
@@ -922,6 +1132,7 @@ export default defineBackground(() => {
                 modelId: settings.embeddingModel,
                 vault: repo.vault,
                 embedQuery: async (query) => {
+                  await syncModelStatusFromOffscreen();
                   const embeddingCount = await db.embeddings.count();
                   if (embeddingCount === 0 && modelStatus.state !== 'ready') return null;
                   try {

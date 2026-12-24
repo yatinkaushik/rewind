@@ -33,6 +33,10 @@ export class DurableIndexingQueue {
   private activeCount = 0;
   private draining = false;
 
+  isDraining(): boolean {
+    return this.draining || this.activeCount > 0;
+  }
+
   constructor(
     private readonly db: RewindDatabase,
     private readonly repo: RewindRepository,

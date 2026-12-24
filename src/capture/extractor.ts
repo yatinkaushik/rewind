@@ -1,5 +1,6 @@
 import { Readability, isProbablyReaderable } from '@mozilla/readability';
 import { classifyPageCategory } from './categorizer';
+import { normalizeHtmlEntitiesToPlainText } from './text-normalizer';
 import { redactSensitiveVisibleText } from '@/privacy/content-filter';
 import type { CapturePagePayload } from '@/types/messages';
 
@@ -104,8 +105,17 @@ function extractStructuredJsonLdSummary(doc: Document): string {
         if (!item || typeof item !== 'object') continue;
         const type = String(item['@type'] ?? '');
         if (/Product|JobPosting|Article|BlogPosting|RealEstateListing|Course|Event/i.test(type)) {
-          const name = typeof item.name === 'string' ? item.name : typeof item.title === 'string' ? item.title : '';
-          const desc = typeof item.description === 'string' ? item.description : '';
+          const rawName =
+            typeof item.name === 'string'
+              ? item.name
+              : typeof item.title === 'string'
+                ? item.title
+                : '';
+          const name = normalizeHtmlEntitiesToPlainText(rawName);
+          const desc =
+            typeof item.description === 'string'
+              ? normalizeHtmlEntitiesToPlainText(item.description)
+              : '';
           const offers = item.offers as Record<string, unknown> | undefined;
           const price = offers?.price ? `${offers.priceCurrency ?? ''} ${offers.price}`.trim() : '';
           const salary = item.baseSalary ? JSON.stringify(item.baseSalary) : '';
@@ -245,15 +255,18 @@ export function extractPageContent(
   options: { isSpaNavigation?: boolean; referrerDomain?: string } = {},
 ): CapturePagePayload {
   const domSensitivity = detectSensitivePageDom(doc);
-  const title =
+  const rawTitle =
     doc.title?.trim() ||
     getMetaContent(doc, ['meta[property="og:title"]', 'meta[name="twitter:title"]']) ||
     url;
-  const description = getMetaContent(doc, [
-    'meta[name="description"]',
-    'meta[property="og:description"]',
-    'meta[name="twitter:description"]',
-  ]);
+  const title = normalizeHtmlEntitiesToPlainText(rawTitle) || url;
+  const description = normalizeHtmlEntitiesToPlainText(
+    getMetaContent(doc, [
+      'meta[name="description"]',
+      'meta[property="og:description"]',
+      'meta[name="twitter:description"]',
+    ]),
+  );
   const canonicalUrl = getMetaContent(doc, ['link[rel="canonical"]']) || undefined;
   const ogType = getMetaContent(doc, ['meta[property="og:type"]']);
   const language = doc.documentElement?.getAttribute('lang')?.trim() || undefined;

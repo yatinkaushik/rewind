@@ -79,11 +79,74 @@ export const DEFAULT_SENSITIVE_DOMAINS: readonly string[] = [
   'digilocker.gov.in',
   'ssa.gov',
   'medicare.gov',
-  // Cloud consoles (often contain secrets/billing/IAM)
+  // Cloud & AI developer consoles (often contain secrets, billing, prompts, or IAM)
   'console.aws.amazon.com',
   'portal.azure.com',
   'console.cloud.google.com',
+  'console.anthropic.com',
+  'aistudio.google.com',
+  'notebooklm.google.com',
+  // Private AI chat & assistant workspaces (public docs on separate hosts/subpaths remain capturable)
+  'chatgpt.com',
+  'chat.openai.com',
+  'claude.ai',
+  'gemini.google.com',
+  'bard.google.com',
+  'copilot.microsoft.com',
+  'perplexity.ai',
+  'poe.com',
+  'chat.deepseek.com',
+  'chat.mistral.ai',
+  'grok.com',
+  'character.ai',
+  'pi.ai',
+  'meta.ai',
+  'you.com',
+  'phind.com',
 ];
+
+const SENSITIVE_HOST_PATH_RULES: ReadonlyArray<{
+  domain: string;
+  pathPattern: RegExp;
+  rule: string;
+}> = [
+  {
+    domain: 'platform.openai.com',
+    pathPattern: /^\/(playground|chat|threads|assistants|logs|storage)(\/|$)/i,
+    rule: 'platform.openai.com/workspace',
+  },
+  {
+    domain: 'github.com',
+    pathPattern: /^\/copilot(\/|$)/i,
+    rule: 'github.com/copilot',
+  },
+  {
+    domain: 'bing.com',
+    pathPattern: /^\/chat(\/|$)/i,
+    rule: 'bing.com/chat',
+  },
+  {
+    domain: 'x.com',
+    pathPattern: /^\/i\/grok(\/|$)/i,
+    rule: 'x.com/i/grok',
+  },
+  {
+    domain: 'huggingface.co',
+    pathPattern: /^\/chat(\/|$)/i,
+    rule: 'huggingface.co/chat',
+  },
+];
+
+// Explicit public documentation subdomains that should remain capturable even when
+// their root AI assistant domain is excluded by default (user blocklists still override).
+const PUBLIC_AI_DOCS_HOSTS = new Set([
+  'docs.perplexity.ai',
+  'docs.mistral.ai',
+  'api-docs.deepseek.com',
+  'support.claude.com',
+  'docs.claude.com',
+  'help.openai.com',
+]);
 
 const SENSITIVE_HOST_LABELS = [
   'bank',
@@ -233,15 +296,17 @@ export function evaluatePagePrivacy(input: SensitivityCheckInput): SensitivityDe
 
   if (input.sensitiveExclusionsEnabled) {
     // 4. Default sensitive domain list
-    for (const sensitiveDomain of DEFAULT_SENSITIVE_DOMAINS) {
-      if (domainMatchesRule(domain, sensitiveDomain)) {
-        return {
-          allowed: false,
-          reason: 'default_sensitive_domain',
-          matchedRule: sensitiveDomain,
-          normalizedDomain: domain,
-          normalizedUrl: urlInfo.normalizedUrl,
-        };
+    if (!PUBLIC_AI_DOCS_HOSTS.has(domain)) {
+      for (const sensitiveDomain of DEFAULT_SENSITIVE_DOMAINS) {
+        if (domainMatchesRule(domain, sensitiveDomain)) {
+          return {
+            allowed: false,
+            reason: 'default_sensitive_domain',
+            matchedRule: sensitiveDomain,
+            normalizedDomain: domain,
+            normalizedUrl: urlInfo.normalizedUrl,
+          };
+        }
       }
     }
 
@@ -259,7 +324,20 @@ export function evaluatePagePrivacy(input: SensitivityCheckInput): SensitivityDe
       }
     }
 
-    // 6. Sensitive URL path heuristics
+    // 6. Sensitive host + path combinations (e.g. AI workspaces on shared doc/code hosts)
+    for (const rule of SENSITIVE_HOST_PATH_RULES) {
+      if (domainMatchesRule(domain, rule.domain) && rule.pathPattern.test(urlInfo.pathname)) {
+        return {
+          allowed: false,
+          reason: 'sensitive_url_path',
+          matchedRule: rule.rule,
+          normalizedDomain: domain,
+          normalizedUrl: urlInfo.normalizedUrl,
+        };
+      }
+    }
+
+    // 7. Sensitive URL path heuristics
     for (const pattern of SENSITIVE_PATH_PATTERNS) {
       if (pattern.test(urlInfo.pathname)) {
         return {
@@ -272,7 +350,7 @@ export function evaluatePagePrivacy(input: SensitivityCheckInput): SensitivityDe
       }
     }
 
-    // 7. Sensitive page title heuristics
+    // 8. Sensitive page title heuristics
     if (input.title) {
       for (const pattern of SENSITIVE_TITLE_PATTERNS) {
         if (pattern.test(input.title)) {

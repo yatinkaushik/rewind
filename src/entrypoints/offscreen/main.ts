@@ -20,7 +20,9 @@ chrome.runtime.onMessage.addListener((raw, sender, sendResponse) => {
   if (
     !raw ||
     typeof raw !== 'object' ||
-    (raw.type !== 'OFFSCREEN_INIT_EMBEDDER' && raw.type !== 'OFFSCREEN_EMBED_TEXTS')
+    (raw.type !== 'OFFSCREEN_INIT_EMBEDDER' &&
+      raw.type !== 'OFFSCREEN_GET_STATUS' &&
+      raw.type !== 'OFFSCREEN_EMBED_TEXTS')
   ) {
     return false;
   }
@@ -33,6 +35,11 @@ chrome.runtime.onMessage.addListener((raw, sender, sendResponse) => {
 
   (async () => {
     try {
+      if (req.type === 'OFFSCREEN_GET_STATUS') {
+        sendResponse({ ok: true, data: engine.getStatus() } satisfies RuntimeResponse);
+        return;
+      }
+
       if (req.type === 'OFFSCREEN_INIT_EMBEDDER') {
         await engine.init(req.modelId || DEFAULT_EMBEDDING_MODEL);
         sendResponse({ ok: true, data: engine.getStatus() } satisfies RuntimeResponse);

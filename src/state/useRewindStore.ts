@@ -10,6 +10,7 @@ import type {
   ConversationRecord,
   DocumentRecord,
   DocumentVersionRecord,
+  IndexingDiagnostics,
   ModelStatus,
   PageCategory,
   RelatedMemoryItem,
@@ -46,6 +47,8 @@ interface RewindState {
   vaultStatus: VaultStatusPayload | null;
   vaultEpoch: number;
   modelStatus: ModelStatus | null;
+  indexingDiagnostics: IndexingDiagnostics | null;
+  isRepairingIndex: boolean;
   storageStats: StorageStats | null;
   blockedDomains: BlockedDomainRecord[];
   activeTabDomain: string | null;
@@ -114,6 +117,13 @@ interface RewindState {
   ) => Promise<RestoreBackupResult>;
   refreshActiveTabDomain: () => Promise<void>;
   refreshStatsAndModel: () => Promise<void>;
+  repairSemanticIndex: () => Promise<{
+    requeuedFailed: number;
+    backfilledDocs: number;
+    diagnostics: IndexingDiagnostics;
+  }>;
+  countDomainMemories: (domain: string) => Promise<{ domain: string; documentCount: number }>;
+  deleteDomainMemories: (domain: string) => Promise<{ domain: string; deletedDocuments: number }>;
   updateSettings: (patch: Partial<Omit<RewindSettings, 'id'>>) => Promise<void>;
   setGeminiApiKey: (apiKey: string, persistLocally: boolean) => Promise<void>;
   clearGeminiApiKey: () => Promise<void>;
@@ -159,6 +169,8 @@ export const useRewindStore = create<RewindState>((set, get) => ({
   vaultStatus: null,
   vaultEpoch: 0,
   modelStatus: null,
+  indexingDiagnostics: null,
+  isRepairingIndex: false,
   storageStats: null,
   blockedDomains: [],
   activeTabDomain: null,
@@ -210,6 +222,11 @@ export const useRewindStore = create<RewindState>((set, get) => ({
             if (status) {
               set({ modelStatus: status });
             }
+          } else if (type === 'INDEXING_STATUS_BROADCAST') {
+            const diagnostics = (msg as { diagnostics?: IndexingDiagnostics }).diagnostics;
+            if (diagnostics) {
+              set({ indexingDiagnostics: diagnostics });
+            }
           } else if (type === 'VAULT_STATUS_BROADCAST') {
             const status = (msg as { status?: VaultStatusPayload }).status;
             if (status) {
@@ -220,6 +237,7 @@ export const useRewindStore = create<RewindState>((set, get) => ({
                 ...(isLocked
                   ? {
                       blockedDomains: [],
+                      indexingDiagnostics: null,
                       searchResults: [],
                       isSearching: false,
                       conversations: [],
@@ -252,12 +270,16 @@ export const useRewindStore = create<RewindState>((set, get) => ({
 
     try {
       const startVaultEpoch = get().vaultEpoch;
-      const [vaultStatus, settings, modelStatus, storageStats] = await Promise.all([
-        sendRuntimeMessage<VaultStatusPayload>({ type: 'GET_VAULT_STATUS' }),
-        sendRuntimeMessage<RewindSettings>({ type: 'GET_SETTINGS' }),
-        sendRuntimeMessage<ModelStatus>({ type: 'GET_MODEL_STATUS' }),
-        sendRuntimeMessage<StorageStats>({ type: 'GET_STORAGE_STATS' }),
-      ]);
+      const [vaultStatus, settings, modelStatus, storageStats, indexingDiagnostics] =
+        await Promise.all([
+          sendRuntimeMessage<VaultStatusPayload>({ type: 'GET_VAULT_STATUS' }),
+          sendRuntimeMessage<RewindSettings>({ type: 'GET_SETTINGS' }),
+          sendRuntimeMessage<ModelStatus>({ type: 'GET_MODEL_STATUS' }),
+          sendRuntimeMessage<StorageStats>({ type: 'GET_STORAGE_STATS' }),
+          sendRuntimeMessage<IndexingDiagnostics>({ type: 'GET_INDEXING_DIAGNOSTICS' }).catch(
+            () => null,
+          ),
+        ]);
       applyThemePreference(settings.theme);
 
       const readable =
@@ -280,6 +302,7 @@ export const useRewindStore = create<RewindState>((set, get) => ({
         vaultStatus,
         settings,
         modelStatus,
+        indexingDiagnostics,
         storageStats,
         blockedDomains,
         conversations,
@@ -326,11 +349,58 @@ export const useRewindStore = create<RewindState>((set, get) => ({
   },
 
   refreshStatsAndModel: async () => {
-    const [modelStatus, storageStats] = await Promise.all([
+    const [modelStatus, storageStats, indexingDiagnostics] = await Promise.all([
       sendRuntimeMessage<ModelStatus>({ type: 'GET_MODEL_STATUS' }),
       sendRuntimeMessage<StorageStats>({ type: 'GET_STORAGE_STATS' }),
+      sendRuntimeMessage<IndexingDiagnostics>({ type: 'GET_INDEXING_DIAGNOSTICS' }).catch(
+        () => null,
+      ),
     ]);
-    set({ modelStatus, storageStats });
+    set({ modelStatus, storageStats, indexingDiagnostics });
+  },
+
+  repairSemanticIndex: async () => {
+    set({ isRepairingIndex: true });
+    try {
+      const res = await sendRuntimeMessage<{
+        enqueueResult: { requeuedFailed: number; backfilledDocs: number };
+        diagnostics: IndexingDiagnostics;
+      }>({ type: 'REPAIR_SEMANTIC_INDEX' });
+      set({ indexingDiagnostics: res.diagnostics });
+      await get().refreshStatsAndModel();
+      return {
+        ...res.enqueueResult,
+        diagnostics: res.diagnostics,
+      };
+    } finally {
+      set({ isRepairingIndex: false });
+    }
+  },
+
+  countDomainMemories: async (domain) => {
+    return sendRuntimeMessage<{ domain: string; documentCount: number }>({
+      type: 'COUNT_DOMAIN_MEMORIES',
+      domain,
+    });
+  },
+
+  deleteDomainMemories: async (domain) => {
+    const res = await sendRuntimeMessage<{ domain: string; deletedDocuments: number }>({
+      type: 'DELETE_DOMAIN_MEMORIES',
+      domain,
+    });
+    if (res.deletedDocuments > 0) {
+      set((s) => ({
+        searchResults: s.searchResults.filter(
+          (r) => r.document.domain !== res.domain && !r.document.domain.endsWith(`.${res.domain}`),
+        ),
+        timelineDocs: s.timelineDocs.filter(
+          (d) => d.domain !== res.domain && !d.domain.endsWith(`.${res.domain}`),
+        ),
+      }));
+      await Promise.all([get().refreshStatsAndModel(), get().loadCollections()]);
+    }
+    return res;
   },
 
   updateSettings: async (patch) => {
@@ -482,6 +552,7 @@ export const useRewindStore = create<RewindState>((set, get) => ({
   warmupEmbeddings: async () => {
     const status = await sendRuntimeMessage<ModelStatus>({ type: 'WARMUP_EMBEDDINGS' });
     set({ modelStatus: status });
+    await get().refreshStatsAndModel();
   },
 
   switchEmbeddingModel: async (modelId) => {

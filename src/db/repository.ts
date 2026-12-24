@@ -2,7 +2,7 @@ import { chunkDocumentText, chunkPdfPages } from '@/capture/chunker';
 import { computeTextDiff, type TextVersionDiff } from '@/capture/version-diff';
 import { computeContentHash, computeDocumentId } from '@/capture/hash';
 import { classifyPageCategory } from '@/capture/categorizer';
-import { normalizeDomainRule } from '@/privacy/sensitive-rules';
+import { domainMatchesRule, normalizeDomainRule } from '@/privacy/sensitive-rules';
 import { quantizeFloat32ToInt8 } from '@/search/quantization';
 import { countTermFrequencies, tokenizeText } from '@/search/tokenizer';
 import type {
@@ -15,6 +15,7 @@ import type {
   DocumentRecord,
   DocumentVersionRecord,
   EmbeddingRecord,
+  IndexingDiagnostics,
   IndexingJobRecord,
   KeywordIndexEntry,
   PageCategory,
@@ -62,6 +63,20 @@ export interface UpsertCapturedPageResult {
   deduplicatedContent: boolean;
   enqueuedJobId?: string;
   chunkCount: number;
+}
+
+function sanitizeDiagnosticError(raw?: string): string | undefined {
+  if (!raw || !raw.trim()) return undefined;
+  let cleaned = raw
+    .replace(/https?:\/\/[^\s"'<>]+/gi, '[redacted-url]')
+    .replace(/[a-z0-9.-]+\.(com|org|net|io|dev|in|co|edu|gov|ai)(\/[^\s"'<>]*)?/gi, '[redacted-host]')
+    .replace(/["'`][^"'`]{12,}["'`]/g, '"[redacted]"')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (cleaned.length > 140) {
+    cleaned = `${cleaned.slice(0, 137)}...`;
+  }
+  return cleaned || undefined;
 }
 
 function buildKeywordEntries(
@@ -685,7 +700,7 @@ export class RewindRepository {
 
     await this.db.transaction(
       'rw',
-      [this.db.embeddings, this.db.documents],
+      [this.db.embeddings, this.db.documents, this.db.schemaMeta],
       async () => {
         const latestDoc = await this.db.documents.get(documentId);
         if (!latestDoc) return; // Document was deleted while embedding ran
@@ -702,6 +717,13 @@ export class RewindRepository {
               ? 'fully_indexed'
               : 'keyword_indexed',
         });
+        if (storedRecords.length > 0) {
+          await this.db.schemaMeta.put({
+            key: 'last_indexing_success_at',
+            value: String(now),
+            updatedAt: now,
+          });
+        }
       },
     );
   }
@@ -913,6 +935,356 @@ export class RewindRepository {
         return true;
       },
     );
+  }
+
+  async countDomainDocuments(rawDomain: string): Promise<{ domain: string; documentCount: number }> {
+    await this.vault.ensureSynced();
+    this.vault.assertReadable();
+    const target = normalizeDomainRule(rawDomain);
+    if (!target) return { domain: '', documentCount: 0 };
+
+    const rawDocs = await this.db.documents.toArray();
+    const docs = await this.vault.decodeDocuments(rawDocs);
+    const matches = docs.filter((d) => domainMatchesRule(d.domain, target));
+    return { domain: target, documentCount: matches.length };
+  }
+
+  async deleteDomainCascade(rawDomain: string): Promise<{ domain: string; deletedDocuments: number }> {
+    await this.vault.ensureSynced();
+    this.vault.assertReadable();
+    const target = normalizeDomainRule(rawDomain);
+    if (!target) return { domain: '', deletedDocuments: 0 };
+
+    const rawDocs = await this.db.documents.toArray();
+    const docs = await this.vault.decodeDocuments(rawDocs);
+    const matchingDocs = docs.filter((d) => domainMatchesRule(d.domain, target));
+
+    let deletedDocuments = 0;
+    for (const doc of matchingDocs) {
+      const ok = await this.deleteDocumentCascade(doc.id);
+      if (ok) deletedDocuments++;
+    }
+    return { domain: target, deletedDocuments };
+  }
+
+  async getIndexingDiagnostics(isQueueRunning = false): Promise<IndexingDiagnostics> {
+    await this.vault.ensureSynced();
+    const settings = await this.getSettings();
+    const [totalDocuments, totalChunks, rawJobs, lastSuccessMeta] = await Promise.all([
+      this.db.documents.count(),
+      this.db.chunks.count(),
+      this.db.indexingJobs.toArray(),
+      this.db.schemaMeta.get('last_indexing_success_at'),
+    ]);
+
+    const pendingJobs = rawJobs.filter((j) => j.status === 'queued').length;
+    const processingJobs = rawJobs.filter((j) => j.status === 'processing').length;
+    const failedJobsList = rawJobs.filter((j) => j.status === 'failed');
+    const failedJobs = failedJobsList.length;
+
+    const latestCompletedAt = rawJobs.reduce(
+      (max, j) => (j.status === 'completed' && j.updatedAt > max ? j.updatedAt : max),
+      0,
+    );
+    const parsedMetaTs = lastSuccessMeta ? Number(lastSuccessMeta.value) : 0;
+    const lastSuccessAt =
+      Math.max(Number.isFinite(parsedMetaTs) ? parsedMetaTs : 0, latestCompletedAt) || undefined;
+
+    const newestFailed = [...failedJobsList].sort((a, b) => b.updatedAt - a.updatedAt)[0];
+    const sanitizedLastError = sanitizeDiagnosticError(newestFailed?.lastError);
+
+    if (this.vault.isLockedOrMigrating()) {
+      const embeddedRawCount = await this.db.embeddings.count();
+      const progressPct =
+        totalChunks > 0
+          ? Math.min(100, Math.round((embeddedRawCount / totalChunks) * 100))
+          : 100;
+      return {
+        modelId: settings.embeddingModel,
+        totalDocuments,
+        totalChunks,
+        eligibleChunks: totalChunks,
+        embeddedChunks: Math.min(totalChunks, embeddedRawCount),
+        pendingChunks: pendingJobs > 0 ? Math.max(0, totalChunks - embeddedRawCount) : 0,
+        processingChunks: 0,
+        failedChunks: failedJobs > 0 ? Math.max(0, totalChunks - embeddedRawCount) : 0,
+        skippedChunks: 0,
+        skippedReasons: {},
+        pendingJobs,
+        processingJobs,
+        failedJobs,
+        progressPct,
+        isRunning: false,
+        vaultLocked: true,
+        lastSuccessAt,
+        sanitizedLastError:
+          'Vault is locked — unlock to inspect per-chunk coverage or run semantic indexing.',
+      };
+    }
+
+    const [rawDocs, rawChunks, rawEmbeddings] = await Promise.all([
+      this.db.documents.toArray(),
+      this.db.chunks.toArray(),
+      this.db.embeddings.toArray(),
+    ]);
+    const docs = await this.vault.decodeDocuments(rawDocs);
+    const embeddings = await Promise.all(rawEmbeddings.map((e) => this.vault.decodeEmbedding(e)));
+
+    const docById = new Map(docs.map((d) => [d.id, d]));
+    const chunksByDoc = new Map<string, Set<string>>();
+    let orphanChunks = 0;
+
+    for (const chunk of rawChunks) {
+      if (!docById.has(chunk.documentId)) {
+        orphanChunks++;
+        continue;
+      }
+      let set = chunksByDoc.get(chunk.documentId);
+      if (!set) {
+        set = new Set<string>();
+        chunksByDoc.set(chunk.documentId, set);
+      }
+      set.add(chunk.id);
+    }
+
+    const embeddedByDoc = new Map<string, Set<string>>();
+    for (const emb of embeddings) {
+      if (emb.model !== settings.embeddingModel) continue;
+      const docChunkIds = chunksByDoc.get(emb.documentId);
+      if (!docChunkIds || !docChunkIds.has(emb.chunkId)) continue;
+      let set = embeddedByDoc.get(emb.documentId);
+      if (!set) {
+        set = new Set<string>();
+        embeddedByDoc.set(emb.documentId, set);
+      }
+      set.add(emb.chunkId);
+    }
+
+    const jobStateByDoc = new Map<
+      string,
+      { hasProcessing: boolean; hasQueued: boolean; latestFailedAt: number }
+    >();
+    for (const job of rawJobs) {
+      let entry = jobStateByDoc.get(job.documentId);
+      if (!entry) {
+        entry = { hasProcessing: false, hasQueued: false, latestFailedAt: 0 };
+        jobStateByDoc.set(job.documentId, entry);
+      }
+      if (job.status === 'processing') entry.hasProcessing = true;
+      else if (job.status === 'queued') entry.hasQueued = true;
+      else if (job.status === 'failed' && job.updatedAt > entry.latestFailedAt) {
+        entry.latestFailedAt = job.updatedAt;
+      }
+    }
+
+    let eligibleChunks = 0;
+    let embeddedChunks = 0;
+    let pendingChunks = 0;
+    let processingChunks = 0;
+    let failedChunks = 0;
+
+    for (const [docId, chunkIds] of chunksByDoc.entries()) {
+      const totalForDoc = chunkIds.size;
+      const embeddedForDoc = embeddedByDoc.get(docId)?.size ?? 0;
+      eligibleChunks += totalForDoc;
+      embeddedChunks += Math.min(totalForDoc, embeddedForDoc);
+      const missing = Math.max(0, totalForDoc - embeddedForDoc);
+      if (missing > 0) {
+        const jobState = jobStateByDoc.get(docId);
+        if (jobState?.hasProcessing) {
+          processingChunks += missing;
+        } else if (jobState?.hasQueued) {
+          pendingChunks += missing;
+        } else if ((jobState?.latestFailedAt ?? 0) > 0) {
+          failedChunks += missing;
+        } else {
+          pendingChunks += missing;
+        }
+      }
+    }
+
+    const skippedReasons: Record<string, number> = {};
+    const metadataOnlyDocs = docs.filter(
+      (d) => d.indexingStatus === 'metadata_only' && (chunksByDoc.get(d.id)?.size ?? 0) === 0,
+    ).length;
+    const scannedEmptyPdfDocs = docs.filter(
+      (d) =>
+        (d.source === 'pdf_file' || d.source === 'pdf_url') &&
+        d.indexingStatus !== 'metadata_only' &&
+        (chunksByDoc.get(d.id)?.size ?? 0) === 0,
+    ).length;
+    const truncatedDocs = docs.filter((d) => d.isTruncated).length;
+    if (metadataOnlyDocs > 0) skippedReasons.history_metadata_only_docs = metadataOnlyDocs;
+    if (scannedEmptyPdfDocs > 0) skippedReasons.scanned_or_empty_pdf_docs = scannedEmptyPdfDocs;
+    if (truncatedDocs > 0) skippedReasons.truncated_large_docs = truncatedDocs;
+    if (orphanChunks > 0) skippedReasons.orphan_chunks = orphanChunks;
+
+    const progressPct =
+      eligibleChunks > 0
+        ? Math.min(100, Math.round((embeddedChunks / eligibleChunks) * 100))
+        : 100;
+
+    return {
+      modelId: settings.embeddingModel,
+      totalDocuments,
+      totalChunks,
+      eligibleChunks,
+      embeddedChunks,
+      pendingChunks,
+      processingChunks,
+      failedChunks,
+      skippedChunks: orphanChunks,
+      skippedReasons,
+      pendingJobs,
+      processingJobs,
+      failedJobs,
+      progressPct,
+      isRunning: isQueueRunning || processingJobs > 0,
+      vaultLocked: false,
+      lastSuccessAt,
+      sanitizedLastError,
+    };
+  }
+
+  async enqueueMissingEmbeddings(options: {
+    retryFailed?: boolean;
+    retryRecoverableOnly?: boolean;
+    now?: number;
+  } = {}): Promise<{ requeuedFailed: number; backfilledDocs: number }> {
+    await this.vault.ensureSynced();
+    this.vault.assertReadable();
+    const now = options.now ?? Date.now();
+    const settings = await this.getSettings();
+
+    const [rawDocs, rawChunks, rawEmbeddings, rawJobs] = await Promise.all([
+      this.db.documents.toArray(),
+      this.db.chunks.toArray(),
+      this.db.embeddings.toArray(),
+      this.db.indexingJobs.toArray(),
+    ]);
+    const docs = await this.vault.decodeDocuments(rawDocs);
+    const embeddings = await Promise.all(rawEmbeddings.map((e) => this.vault.decodeEmbedding(e)));
+
+    const chunksByDoc = new Map<string, Set<string>>();
+    for (const c of rawChunks) {
+      let set = chunksByDoc.get(c.documentId);
+      if (!set) {
+        set = new Set<string>();
+        chunksByDoc.set(c.documentId, set);
+      }
+      set.add(c.id);
+    }
+
+    const embeddedByDoc = new Map<string, Set<string>>();
+    for (const emb of embeddings) {
+      if (emb.model !== settings.embeddingModel) continue;
+      if (!chunksByDoc.get(emb.documentId)?.has(emb.chunkId)) continue;
+      let set = embeddedByDoc.get(emb.documentId);
+      if (!set) {
+        set = new Set<string>();
+        embeddedByDoc.set(emb.documentId, set);
+      }
+      set.add(emb.chunkId);
+    }
+
+    const activeJobDocIds = new Set<string>();
+    const recentFailedDocIds = new Set<string>();
+    const failedToReset: IndexingJobRecord[] = [];
+    const docIdsSet = new Set(docs.map((d) => d.id));
+
+    for (const job of rawJobs) {
+      if (!docIdsSet.has(job.documentId)) continue;
+      if (job.status === 'queued' || job.status === 'processing') {
+        activeJobDocIds.add(job.documentId);
+      } else if (job.status === 'failed') {
+        const isRecoverableMsg =
+          !job.lastError ||
+          /invalid offscreen|offscreen|failed to generate|model|embedding|timeout|ipc|paused/i.test(
+            job.lastError,
+          );
+        const shouldReset =
+          options.retryFailed && (!options.retryRecoverableOnly || isRecoverableMsg);
+        if (shouldReset) {
+          failedToReset.push(job);
+          activeJobDocIds.add(job.documentId);
+        } else {
+          recentFailedDocIds.add(job.documentId);
+        }
+      }
+    }
+
+    const shortModel = settings.embeddingModel.replace(/[^a-z0-9]/gi, '_').slice(0, 24);
+    const docsFullyIndexed: Array<{ id: string; embeddedChunkCount: number }> = [];
+    const docsToUpdate: Array<{ id: string; embeddedChunkCount: number }> = [];
+    const jobsToPut: IndexingJobRecord[] = [];
+
+    for (const doc of docs) {
+      const chunkCountForDoc = chunksByDoc.get(doc.id)?.size ?? 0;
+      if (chunkCountForDoc === 0) continue;
+      const validEmbedded = embeddedByDoc.get(doc.id)?.size ?? 0;
+      if (validEmbedded >= chunkCountForDoc) {
+        if (doc.indexingStatus !== 'fully_indexed' || doc.embeddedChunkCount !== validEmbedded) {
+          docsFullyIndexed.push({ id: doc.id, embeddedChunkCount: validEmbedded });
+        }
+        continue;
+      }
+
+      if (doc.indexingStatus === 'fully_indexed' || doc.embeddedChunkCount !== validEmbedded) {
+        docsToUpdate.push({ id: doc.id, embeddedChunkCount: validEmbedded });
+      }
+
+      if (!activeJobDocIds.has(doc.id) && !recentFailedDocIds.has(doc.id)) {
+        jobsToPut.push({
+          id: `backfill_${doc.id}_${shortModel}`,
+          documentId: doc.id,
+          type: 'reembed_document',
+          status: 'queued',
+          attempts: 0,
+          maxAttempts: 4,
+          nextRunAt: now,
+          createdAt: now,
+          updatedAt: now,
+        });
+      }
+    }
+
+    await this.db.transaction(
+      'rw',
+      [this.db.documents, this.db.indexingJobs],
+      async () => {
+        for (const job of failedToReset) {
+          await this.db.indexingJobs.update(job.id, {
+            status: 'queued',
+            attempts: 0,
+            maxAttempts: Math.max(4, job.maxAttempts ?? 4),
+            lockedAt: undefined,
+            lastError: undefined,
+            nextRunAt: now,
+            updatedAt: now,
+          });
+        }
+        for (const f of docsFullyIndexed) {
+          await this.db.documents.update(f.id, {
+            embeddedChunkCount: f.embeddedChunkCount,
+            indexingStatus: 'fully_indexed',
+          });
+        }
+        for (const u of docsToUpdate) {
+          await this.db.documents.update(u.id, {
+            embeddedChunkCount: u.embeddedChunkCount,
+            indexingStatus: 'keyword_indexed',
+          });
+        }
+        if (jobsToPut.length > 0) {
+          await this.db.indexingJobs.bulkPut(jobsToPut);
+        }
+      },
+    );
+
+    return {
+      requeuedFailed: failedToReset.length,
+      backfilledDocs: jobsToPut.length,
+    };
   }
 
   async clearAllData(resetSettings = false): Promise<void> {

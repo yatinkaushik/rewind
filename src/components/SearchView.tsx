@@ -101,6 +101,9 @@ export const SearchView: React.FC = () => {
     isSearching,
     searchError,
     modelStatus,
+    indexingDiagnostics,
+    isRepairingIndex,
+    storageStats,
     collections,
     setSearchQuery,
     setSearchFilters,
@@ -110,7 +113,13 @@ export const SearchView: React.FC = () => {
     getRelatedMemories,
     setActiveTab,
     warmupEmbeddings,
+    repairSemanticIndex,
+    refreshStatsAndModel,
   } = useRewindStore();
+
+  useEffect(() => {
+    void refreshStatsAndModel();
+  }, [refreshStatsAndModel]);
 
   const [showFilters, setShowFilters] = useState(false);
   const [showPdfDrawer, setShowPdfDrawer] = useState(false);
@@ -210,16 +219,16 @@ export const SearchView: React.FC = () => {
   const activeCollectionFilter = collections.find((c) => c.id === searchFilters.collectionId);
 
   return (
-    <div className="flex flex-col h-full">
-      <div className="p-3 border-b border-[var(--rw-border)] bg-[var(--rw-surface)]">
+    <div className="flex flex-col h-full min-w-0">
+      <div className="p-2.5 sm:p-3 border-b border-[var(--rw-border)] bg-[var(--rw-surface)] min-w-0">
         <form
           onSubmit={(e) => {
             e.preventDefault();
             void runSearch();
           }}
-          className="relative flex items-center gap-1.5"
+          className="relative flex items-center gap-1 sm:gap-1.5 min-w-0"
         >
-          <div className="relative flex-1">
+          <div className="relative flex-1 min-w-0">
             <Search
               className="w-4 h-4 text-[var(--rw-text-muted)] absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"
               aria-hidden="true"
@@ -230,9 +239,9 @@ export const SearchView: React.FC = () => {
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               onKeyDown={handleKeyDown}
-              placeholder="Search what you read or saw online…"
+              placeholder="Search memories…"
               aria-label="Search browsing memories"
-              className="w-full pl-8 pr-8 py-2 text-sm rounded-lg border border-[var(--rw-border)] bg-[var(--rw-bg)] text-[var(--rw-text)] placeholder:text-[var(--rw-text-muted)] focus:outline-none focus:ring-2 focus:ring-zinc-400 dark:focus:ring-zinc-600"
+              className="w-full min-w-0 pl-8 pr-7 py-2 text-sm rounded-lg border border-[var(--rw-border)] bg-[var(--rw-bg)] text-[var(--rw-text)] placeholder:text-[var(--rw-text-muted)] focus:outline-none focus:ring-2 focus:ring-zinc-400 dark:focus:ring-zinc-600"
             />
             {searchQuery && (
               <button
@@ -280,7 +289,7 @@ export const SearchView: React.FC = () => {
           <button
             type="submit"
             disabled={isSearching}
-            className="px-3 py-2 rounded-lg bg-[var(--rw-accent)] text-[var(--rw-accent-fg)] text-xs font-medium hover:opacity-90 disabled:opacity-50 cursor-pointer"
+            className="px-2.5 sm:px-3 py-2 rounded-lg bg-[var(--rw-accent)] text-[var(--rw-accent-fg)] text-xs font-medium hover:opacity-90 disabled:opacity-50 cursor-pointer shrink-0"
           >
             {isSearching ? <Loader2 className="w-4 h-4 animate-spin" /> : 'Search'}
           </button>
@@ -406,26 +415,54 @@ export const SearchView: React.FC = () => {
             </button>
           </div>
         )}
-        {modelStatus && modelStatus.state !== 'ready' && (
-          <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-[var(--rw-text-muted)]">
-            <span className="truncate">
-              {modelStatus.state === 'loading'
-                ? modelStatus.message
-                : modelStatus.state === 'fallback_keyword'
-                  ? 'Keyword mode active (semantic model unavailable)'
-                  : 'Keyword search active · Semantic AI initializes on demand'}
-            </span>
-            {modelStatus.state === 'idle' && (
+        <div className="mt-2 flex flex-wrap items-center justify-between gap-1.5 text-[11px] text-[var(--rw-text-muted)] min-w-0">
+          <span className="truncate min-w-0">
+            {modelStatus?.state === 'loading'
+              ? modelStatus.message
+              : modelStatus?.state === 'fallback_keyword'
+                ? 'Keyword mode active · semantic runtime unavailable'
+                : modelStatus?.state === 'ready'
+                  ? indexingDiagnostics &&
+                    indexingDiagnostics.eligibleChunks > 0 &&
+                    indexingDiagnostics.embeddedChunks < indexingDiagnostics.eligibleChunks
+                    ? `Semantic AI Ready (${modelStatus.backend === 'none' ? 'WASM' : modelStatus.backend.toUpperCase()}) · ${indexingDiagnostics.embeddedChunks}/${indexingDiagnostics.eligibleChunks} chunks (${indexingDiagnostics.progressPct}%)`
+                    : `Semantic AI Ready (${modelStatus.backend === 'none' ? 'WASM' : modelStatus.backend.toUpperCase()})` +
+                      (indexingDiagnostics && indexingDiagnostics.eligibleChunks > 0
+                        ? ` · ${indexingDiagnostics.embeddedChunks}/${indexingDiagnostics.eligibleChunks} chunks indexed`
+                        : '')
+                  : (indexingDiagnostics?.embeddedChunks ?? storageStats?.embeddingCount ?? 0) > 0
+                    ? `Hybrid search ready (${indexingDiagnostics?.embeddedChunks ?? storageStats?.embeddingCount ?? 0} embeddings · AI warms on search)`
+                    : 'Keyword search active · Semantic AI initializes on demand'}
+          </span>
+          <div className="flex items-center gap-2 shrink-0">
+            {modelStatus?.state === 'ready' &&
+              indexingDiagnostics &&
+              !indexingDiagnostics.vaultLocked &&
+              indexingDiagnostics.eligibleChunks > 0 &&
+              indexingDiagnostics.embeddedChunks < indexingDiagnostics.eligibleChunks &&
+              !indexingDiagnostics.isRunning && (
+                <button
+                  type="button"
+                  disabled={isRepairingIndex}
+                  onClick={() => void repairSemanticIndex()}
+                  className="underline hover:text-[var(--rw-text)] disabled:opacity-50 cursor-pointer"
+                >
+                  {isRepairingIndex ? 'Repairing…' : 'Repair Index'}
+                </button>
+              )}
+            {(!modelStatus || modelStatus.state === 'idle') && (
               <button
                 type="button"
                 onClick={() => void warmupEmbeddings()}
-                className="shrink-0 underline hover:text-[var(--rw-text)] cursor-pointer"
+                className="underline hover:text-[var(--rw-text)] cursor-pointer"
               >
-                Enable AI
+                {(indexingDiagnostics?.embeddedChunks ?? storageStats?.embeddingCount ?? 0) > 0
+                  ? 'Warm up AI'
+                  : 'Enable AI'}
               </button>
             )}
           </div>
-        )}
+        </div>
       </div>
 
       <div className="flex-1 overflow-y-auto p-3 space-y-2.5">

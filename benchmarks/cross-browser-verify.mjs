@@ -57,11 +57,22 @@ async function verifyBrowser(target) {
     });
     await panel.getByRole('navigation', { name: 'Primary navigation' }).waitFor({ timeout: 8_000 });
 
-    // Verify responsiveness check (320px width must have no severe horizontal overflow)
-    await panel.setViewportSize({ width: 320, height: 700 });
-    const overflow320 = await panel.evaluate(
-      () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
-    );
+    // Verify responsiveness across 320, 360, 400, 480, 520 px widths
+    const overflowByWidth = {};
+    for (const w of [320, 360, 400, 480, 520]) {
+      await panel.setViewportSize({ width: w, height: 700 });
+      overflowByWidth[w] = await panel.evaluate((targetW) => {
+        const scrollOverflow = document.documentElement.scrollWidth - document.documentElement.clientWidth;
+        const navClipped = Array.from(
+          document.querySelectorAll('nav[aria-label="Primary navigation"] button'),
+        ).some((btn) => {
+          const r = btn.getBoundingClientRect();
+          return r.right > targetW + 1 || r.left < -1 || r.width === 0 || r.height === 0;
+        });
+        return { scrollOverflow, navClipped };
+      }, w);
+    }
+    await panel.setViewportSize({ width: 380, height: 700 });
 
     // Quick Vault Lock/Unlock check inside that browser engine
     await panel.getByRole('button', { name: 'Settings' }).click();
@@ -83,7 +94,7 @@ async function verifyBrowser(target) {
       loaded: true,
       userAgent: version,
       apis,
-      overflowAt320Px: overflow320,
+      overflowByWidth,
       onboardingAndVaultVerified: true,
     };
   } catch (err) {

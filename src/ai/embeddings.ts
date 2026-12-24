@@ -79,6 +79,7 @@ export class LocalEmbeddingEngine {
 
   async init(modelId = DEFAULT_EMBEDDING_MODEL): Promise<FeatureExtractionPipeline> {
     if (this.extractor && this.status.modelId === modelId) {
+      this.listener.onStatusChange?.(this.getStatus());
       return this.extractor;
     }
     if (this.initPromise && this.status.modelId === modelId) {

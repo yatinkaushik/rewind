@@ -1,6 +1,8 @@
+import { normalizeHtmlEntitiesToPlainText } from '@/capture/text-normalizer';
 import type { DocumentRecord, PageCategory } from '@/types/domain';
 import type { Bm25Match } from './bm25';
 import type { SoftTimeWindow } from './query-parser';
+import { tokenizeText } from './tokenizer';
 import type { VectorSearchHit } from './vector';
 
 export interface RrfFusionInput {
@@ -37,7 +39,8 @@ export function extractBestSnippet(
   queryTerms: string[],
   maxLength = 220,
 ): string {
-  const sourceText = (bestChunkText || doc.text || doc.description || doc.title).trim();
+  const rawSource = (bestChunkText || doc.text || doc.description || doc.title).trim();
+  const sourceText = normalizeHtmlEntitiesToPlainText(rawSource);
   if (!sourceText) return doc.url;
 
   const lower = sourceText.toLowerCase();
@@ -102,22 +105,41 @@ export function fuseResultsRrf(input: RrfFusionInput): FusedCandidate[] {
     }
 
     const kwCoverage = kw ? kw.match.matchedTerms.length / totalQueryTerms : 0;
-    const kwScale = kw ? 0.65 + 0.35 * Math.min(1, kwCoverage) : 0;
+    const kwScale = kw
+      ? totalQueryTerms <= 1
+        ? 1
+        : 0.2 + 0.8 * Math.pow(Math.min(1, kwCoverage), 1.4)
+      : 0;
     const kwRrf = kw ? (1 / (k + kw.rank)) * kwScale : 0;
     const semRrf = sem ? 1 / (k + sem.rank) : 0;
+    // Continuous calibrated semantic score differentiates high-similarity answers from weak semantic tails
+    const semConfSignal = sem ? 0.012 * Math.max(0, Math.min(1, sem.hit.score)) : 0;
 
     const titleLower = doc.title.toLowerCase();
     const domainLower = doc.domain.toLowerCase();
     const bodyLower = (doc.text || doc.description || '').toLowerCase();
 
-    // Title term overlap boost
+    // Title term overlap & core entity title coverage boost
+    const titleWords = tokenizeText(
+      doc.title.split(/\s+[-|–—:]\s+/)[0] ?? doc.title,
+      { removeStopwords: true },
+    );
     let titleMatches = 0;
     for (const qt of input.queryTerms) {
       if (qt.length >= 2 && titleLower.includes(qt.toLowerCase())) {
         titleMatches++;
       }
     }
-    const titleSignal = input.queryTerms.length > 0 ? 0.0042 * (titleMatches / totalQueryTerms) : 0;
+    const queryTitleRatio = input.queryTerms.length > 0 ? titleMatches / totalQueryTerms : 0;
+    let docTitleMatchedCount = 0;
+    const querySet = new Set(input.queryTerms.map((t) => t.toLowerCase()));
+    for (const tw of titleWords) {
+      if (querySet.has(tw)) docTitleMatchedCount++;
+    }
+    const coreTitleCoverage = titleWords.length > 0 ? docTitleMatchedCount / titleWords.length : 0;
+    const titleSignal =
+      0.0055 * queryTitleRatio +
+      (titleWords.length >= 1 && coreTitleCoverage >= 0.8 ? 0.0038 : 0.002 * coreTitleCoverage);
 
     // Exact quoted phrase or strong entity hint boost
     let phraseSignal = 0;
@@ -140,9 +162,9 @@ export function fuseResultsRrf(input: RrfFusionInput): FusedCandidate[] {
     }
     const entitySignal = Math.min(0.0064, entityHits * 0.0032);
 
-    // Gentle recency signal (decays smoothly over 30 days)
+    // Metadata tie-breakers kept smaller than primary relevance & rank gaps
     const ageDays = Math.max(0, (now - doc.lastVisitedAt) / (24 * 60 * 60 * 1000));
-    const recencySignal = 0.0018 * Math.exp(-ageDays / 30);
+    const recencySignal = 0.0004 * Math.exp(-ageDays / 30);
 
     // Soft local time-of-day window signal (e.g., standalone "before lunch")
     let timeWindowSignal = 0;
@@ -153,14 +175,14 @@ export function fuseResultsRrf(input: RrfFusionInput): FusedCandidate[] {
       }
     }
 
-    // Gentle visit frequency & category signals
-    const visitSignal = 0.0006 * Math.min(5, Math.log1p(doc.visitCount));
-    const catSignal = catBoostSet.has(doc.category) ? 0.0012 : 0;
-    const contentRichSignal = doc.indexingStatus === 'metadata_only' ? 0 : 0.0004;
+    const visitSignal = 0.00015 * Math.min(3, Math.log1p(doc.visitCount));
+    const catSignal = catBoostSet.has(doc.category) ? 0.0006 : 0;
+    const contentRichSignal = doc.indexingStatus === 'metadata_only' ? 0 : 0.0001;
 
     const score =
       kwRrf +
       semRrf +
+      semConfSignal +
       titleSignal +
       phraseSignal +
       entitySignal +

@@ -308,3 +308,24 @@ export interface StorageStats {
   quotaBytes: number;
   budgetBytes: number;
 }
+
+export interface IndexingDiagnostics {
+  modelId: string;
+  totalDocuments: number;
+  totalChunks: number;
+  eligibleChunks: number;
+  embeddedChunks: number;
+  pendingChunks: number;
+  processingChunks: number;
+  failedChunks: number;
+  skippedChunks: number;
+  skippedReasons: Record<string, number>;
+  pendingJobs: number;
+  processingJobs: number;
+  failedJobs: number;
+  progressPct: number;
+  isRunning: boolean;
+  vaultLocked?: boolean;
+  lastSuccessAt?: number;
+  sanitizedLastError?: string;
+}

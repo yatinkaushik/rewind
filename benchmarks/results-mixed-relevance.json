@@ -1,0 +1,37 @@
+{
+  "modelId": "Xenova/all-MiniLM-L6-v2",
+  "documentCount": 28,
+  "chunkCount": 28,
+  "queryCount": 24,
+  "metrics": {
+    "keywordOnly": {
+      "queries": 24,
+      "recallAt1": 100,
+      "recallAt3": 100,
+      "recallAt5": 100,
+      "mrr": 1
+    },
+    "partialEmbedded25PctHybrid": {
+      "queries": 24,
+      "recallAt1": 50,
+      "recallAt3": 79.2,
+      "recallAt5": 95.8,
+      "mrr": 0.663
+    },
+    "semanticOnly": {
+      "queries": 24,
+      "recallAt1": 95.8,
+      "recallAt3": 100,
+      "recallAt5": 100,
+      "mrr": 0.979
+    },
+    "hybridCalibrated": {
+      "queries": 24,
+      "recallAt1": 100,
+      "recallAt3": 100,
+      "recallAt5": 100,
+      "mrr": 1
+    }
+  },
+  "top1Misses": []
+}

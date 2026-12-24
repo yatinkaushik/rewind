@@ -3,6 +3,7 @@ import type {
   ChatMessageRecord,
   DocumentRecord,
   ModelStatus,
+  IndexingDiagnostics,
   PageCategory,
   RewindSettings,
   SearchFilters,
@@ -41,12 +42,16 @@ export type RuntimeRequest =
   | { type: 'ADD_BLOCKED_DOMAIN'; domain: string }
   | { type: 'REMOVE_BLOCKED_DOMAIN'; domain: string }
   | { type: 'GET_BLOCKED_DOMAINS' }
+  | { type: 'COUNT_DOMAIN_MEMORIES'; domain: string }
+  | { type: 'DELETE_DOMAIN_MEMORIES'; domain: string }
   | { type: 'SEARCH_MEMORIES'; query: string; filters?: SearchFilters; limit?: number }
   | { type: 'GET_TIMELINE'; limit?: number; offset?: number; domain?: string; category?: PageCategory }
   | { type: 'DELETE_DOCUMENT'; documentId: string }
   | { type: 'CLEAR_ALL_DATA'; resetSettings?: boolean }
   | { type: 'EXPORT_DATA'; includeEmbeddings?: boolean; includeConversations?: boolean }
   | { type: 'GET_STORAGE_STATS' }
+  | { type: 'GET_INDEXING_DIAGNOSTICS' }
+  | { type: 'REPAIR_SEMANTIC_INDEX' }
   | { type: 'GET_MODEL_STATUS' }
   | { type: 'WARMUP_EMBEDDINGS' }
   | { type: 'SWITCH_EMBEDDING_MODEL'; modelId: string }
@@ -98,6 +103,7 @@ export type RuntimeRequest =
     }
   | { type: 'RESTORE_PLAINTEXT_BACKUP'; rawJson: string; includeConversations?: boolean }
   | { type: 'OFFSCREEN_INIT_EMBEDDER'; modelId: string }
+  | { type: 'OFFSCREEN_GET_STATUS' }
   | { type: 'OFFSCREEN_EMBED_TEXTS'; texts: string[]; modelId: string; role?: 'query' | 'passage' }
   | { type: 'OFFSCREEN_MODEL_STATUS'; status: ModelStatus };
 
@@ -135,12 +141,16 @@ const VALID_TYPES = new Set<string>([
   'ADD_BLOCKED_DOMAIN',
   'REMOVE_BLOCKED_DOMAIN',
   'GET_BLOCKED_DOMAINS',
+  'COUNT_DOMAIN_MEMORIES',
+  'DELETE_DOMAIN_MEMORIES',
   'SEARCH_MEMORIES',
   'GET_TIMELINE',
   'DELETE_DOCUMENT',
   'CLEAR_ALL_DATA',
   'EXPORT_DATA',
   'GET_STORAGE_STATS',
+  'GET_INDEXING_DIAGNOSTICS',
+  'REPAIR_SEMANTIC_INDEX',
   'GET_MODEL_STATUS',
   'WARMUP_EMBEDDINGS',
   'SWITCH_EMBEDDING_MODEL',
@@ -176,6 +186,7 @@ const VALID_TYPES = new Set<string>([
   'RESTORE_ENCRYPTED_BACKUP',
   'RESTORE_PLAINTEXT_BACKUP',
   'OFFSCREEN_INIT_EMBEDDER',
+  'OFFSCREEN_GET_STATUS',
   'OFFSCREEN_EMBED_TEXTS',
   'OFFSCREEN_MODEL_STATUS',
 ]);
@@ -242,7 +253,10 @@ export function validateRuntimeRequest(raw: unknown): RuntimeRequest | null {
     case 'GET_SETTINGS':
     case 'GET_BLOCKED_DOMAINS':
     case 'GET_STORAGE_STATS':
+    case 'GET_INDEXING_DIAGNOSTICS':
+    case 'REPAIR_SEMANTIC_INDEX':
     case 'GET_MODEL_STATUS':
+    case 'OFFSCREEN_GET_STATUS':
     case 'WARMUP_EMBEDDINGS':
     case 'LIST_CONVERSATIONS':
     case 'LIST_COLLECTIONS':
@@ -380,7 +394,9 @@ export function validateRuntimeRequest(raw: unknown): RuntimeRequest | null {
     }
 
     case 'ADD_BLOCKED_DOMAIN':
-    case 'REMOVE_BLOCKED_DOMAIN': {
+    case 'REMOVE_BLOCKED_DOMAIN':
+    case 'COUNT_DOMAIN_MEMORIES':
+    case 'DELETE_DOMAIN_MEMORIES': {
       if (typeof raw.domain !== 'string' || raw.domain.trim().length === 0 || raw.domain.length > 255) {
         return null;
       }
@@ -746,4 +762,4 @@ export interface AskAiResponsePayload {
   assistantMessage: ChatMessageRecord;
 }
 
-export type { StorageStats, VaultStatusPayload };
+export type { IndexingDiagnostics, StorageStats, VaultStatusPayload };

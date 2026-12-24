@@ -4,6 +4,7 @@ import { classifyPageCategory } from '@/capture/categorizer';
 import { chunkDocumentText, estimateModelTokens } from '@/capture/chunker';
 import { extractPageContent, MAX_EXTRACTED_CHARS } from '@/capture/extractor';
 import { computeContentHash, computeDocumentId } from '@/capture/hash';
+import { extractBestSnippet } from '@/search/rrf';
 
 function parseHtml(html: string): Document {
   return new DOMParser().parseFromString(html, 'text/html');
@@ -156,5 +157,69 @@ describe('Hashing & Token-Aware Chunking', () => {
     }
     const uniqueTexts = new Set(chunks.map((c) => c.text));
     expect(uniqueTexts.size).toBe(chunks.length);
+  });
+});
+
+describe('RW-005: Safe HTML Entity Normalization', () => {
+  it('decodes single and double-escaped JobPosting markup without raw tags', () => {
+    const doc = parseHtml(`
+      <html>
+        <head>
+          <title>Backend Engineer &amp;lt;Remote&amp;gt;</title>
+          <meta name="description" content="&lt;p&gt;Build APIs with stipend &#8377;50,000.&lt;/p&gt;" />
+          <script type="application/ld+json">
+            {
+              "@type": "JobPosting",
+              "title": "Backend Engineer",
+              "description": "&amp;lt;p&amp;gt;Requirements:&amp;lt;/p&amp;gt;&amp;lt;ul&amp;gt;&amp;lt;li&amp;gt;Node.js &amp;amp; PostgreSQL&amp;lt;/li&amp;gt;&amp;lt;li&amp;gt;Salary &lt; 200000 INR&amp;lt;/li&amp;gt;&amp;lt;/ul&amp;gt;"
+            }
+          </script>
+        </head>
+        <body>
+          <main><h1>Backend Engineer</h1><p>Apply before Friday.</p></main>
+        </body>
+      </html>
+    `);
+
+    const payload = extractPageContent(doc, 'https://jobs.example.com/backend-1');
+    expect(payload.title).not.toContain('&lt;');
+    expect(payload.description).toBe('Build APIs with stipend ₹50,000.');
+    expect(payload.text).toContain('Requirements: Node.js & PostgreSQL');
+    expect(payload.text).toContain('Salary < 200000 INR');
+    expect(payload.text).not.toContain('&lt;');
+    expect(payload.text).not.toContain('&gt;');
+    expect(payload.text).not.toContain('<p>');
+    expect(payload.text).not.toContain('<li>');
+  });
+
+  it('normalizes legacy stored snippets inside extractBestSnippet cleanly', () => {
+    const snippet = extractBestSnippet(
+      {
+        id: 'doc-1',
+        url: 'https://jobs.example.com/role',
+        domain: 'jobs.example.com',
+        title: 'Systems Engineer',
+        description: '',
+        text: '&lt;div&gt;&lt;p&gt;Distributed storage team hiring now.&lt;/p&gt;&lt;/div&gt;',
+        category: 'job',
+        contentHash: 'abc',
+        firstVisitedAt: 1,
+        lastVisitedAt: 2,
+        visitCount: 1,
+        wordCount: 5,
+        charCount: 50,
+        originalCharCount: 50,
+        isTruncated: false,
+        source: 'captured',
+        indexingStatus: 'keyword_indexed',
+        chunkCount: 1,
+        embeddedChunkCount: 0,
+        updatedAt: 2,
+      },
+      undefined,
+      ['storage'],
+    );
+    expect(snippet).toBe('Distributed storage team hiring now.');
+    expect(snippet).not.toContain('&lt;');
   });
 });

@@ -138,3 +138,61 @@ describe('Visible Content Secret Redactor', () => {
     expect(sanitizedText).toContain('Docker storage drivers and overlay2');
   });
 });
+
+describe('RW-003: Private AI Conversation Exclusions', () => {
+  const baseInput = {
+    sensitiveExclusionsEnabled: true,
+    userBlockedDomains: [],
+    perSiteDisabledDomains: [],
+  };
+
+  it('excludes private AI chat and workspace URLs by default', () => {
+    const privateAiUrls = [
+      'https://chatgpt.com/c/67890-private-salary-negotiation',
+      'https://chat.openai.com/',
+      'https://claude.ai/chat/abc-123',
+      'https://gemini.google.com/app/xyz',
+      'https://copilot.microsoft.com/chats/123',
+      'https://www.perplexity.ai/search/private-notes',
+      'https://poe.com/chat/123',
+      'https://chat.deepseek.com/',
+      'https://chat.mistral.ai/chat',
+      'https://grok.com/',
+      'https://aistudio.google.com/prompts/new_chat',
+      'https://notebooklm.google.com/notebook/abc',
+      'https://platform.openai.com/playground/chat',
+      'https://github.com/copilot/c/123',
+      'https://huggingface.co/chat/conversation/42',
+      'https://x.com/i/grok',
+    ];
+
+    for (const url of privateAiUrls) {
+      const decision = evaluatePagePrivacy({
+        ...baseInput,
+        url,
+        title: 'Private assistant conversation',
+      });
+      expect(decision.allowed, `Expected excluded: ${url}`).toBe(false);
+    }
+  });
+
+  it('keeps public AI and developer documentation capturable', () => {
+    const publicDocUrls = [
+      'https://platform.openai.com/docs/guides/embeddings',
+      'https://docs.anthropic.com/en/docs/welcome',
+      'https://ai.google.dev/gemini-api/docs',
+      'https://docs.perplexity.ai/home',
+      'https://huggingface.co/Xenova/all-MiniLM-L6-v2',
+      'https://github.com/yatinkaushik/rewind',
+    ];
+
+    for (const url of publicDocUrls) {
+      const decision = evaluatePagePrivacy({
+        ...baseInput,
+        url,
+        title: 'API Documentation',
+      });
+      expect(decision.allowed, `Expected allowed: ${url}`).toBe(true);
+    }
+  });
+});

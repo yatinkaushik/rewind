@@ -2,7 +2,7 @@
 
 > **Never lose anything you find online.**
 
-![Release](https://img.shields.io/badge/release-v0.7.0--rc.1%20pre--release-blue)
+![Release](https://img.shields.io/badge/release-v0.7.1--rc.1%20pre--release-blue)
 ![Manifest V3](https://img.shields.io/badge/Manifest-V3-green)
 ![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
 ![Storage](https://img.shields.io/badge/Storage-Local%20IndexedDB%20%2B%20AES--GCM--256-black)
@@ -32,7 +32,7 @@ Cloud-hosted "AI history" tools solve recall by sending your entire browsing str
 - **Context-Aware Conversational Memory (Ask AI):** Resolves follow-ups (*"the second one"*, *"what about the other company?"*), scopes to topic collections, defaults to **Local Extractive Synthesis** with inline clickable citations (never inventing URLs), and supports capability-gated Chrome Built-in AI (`LanguageModel`) or explicit opt-in Gemini BYOK.
 - **PDF Extraction & Page-Level Citations:** Local `pdfjs-dist` extraction for user-selected `.pdf` files and cookieless (`credentials: 'omit'`) public HTTP(S) PDFs with `[Page N]` chunking and `#page=N` citations (`25 MB` / `120` pages cap).
 - **Smart Collections, Sessions, Page Versions & Knowledge Graph:** Incremental centroid topic clustering (`Topics`), temporal/semantic session reconstruction (`Visits | Sessions`), content-hash revisit diffs (`documentVersions`), incremental entity + vector related memories, and `rw` address-bar omnibox search.
-- **Consent-Gated Privacy Engine:** Zero collection before onboarding consent. Automatically excludes incognito windows, `file://`/`chrome://` pages, password fields, form inputs, `contenteditable`/`[role="textbox"]`, inline & computed-stylesheet hidden DOM elements, checkout/auth paths, and default banking/webmail/messaging domains.
+- **Consent-Gated Privacy Engine:** Zero collection before onboarding consent. Automatically excludes incognito windows, `file://`/`chrome://` pages, password fields, form inputs, `contenteditable`/`[role="textbox"]`, inline & computed-stylesheet hidden DOM elements, checkout/auth paths, default banking/webmail/messaging domains, and private AI chat workspaces (`chatgpt.com`, `claude.ai`, `gemini.google.com`, `copilot.microsoft.com`, `perplexity.ai`, etc.) while offering explicit user-confirmed per-domain deletion and a **Repair Semantic Index** diagnostic panel.
 
 ---
 
@@ -93,7 +93,8 @@ Measured inside isolated Chromium (`HeadlessChrome/159.0.0.0`; full tables and m
 | **INT8 Quantization Impact** | Real ONNX vectors (`int8_q1` vs Float32 baseline) | **~74% vector storage savings**, **0.0% Recall@5/MRR degradation** (`100%` top-5 agreement English) |
 | **English Relevance** | 100 docs / 51 queries, real `all-MiniLM-L6-v2` | **Recall@5 `100.0%`** (`96.1%` R@1, `MRR 0.980`; held-out 15: `100%` R@1 & R@5) |
 | **Multilingual Primary** | 108 docs / 34 Hindi, Hinglish & mixed queries (`multilingual-e5-small`) | **Recall@5 `100.0%`** (`MRR 0.907`, `nDCG@5 0.900`; offline cached eval `4,649 ms`) |
-| **Unseen Held-Out Eval** | 22 new queries + 4 zero-result traps (`multilingual-e5-small` @ `0.81`) | **Recall@5 `90.9%`**, `MRR 0.856`, `nDCG@5 0.866`, **Zero-result false positives `0.0%` (`0/4`)** |
+| **Unseen Held-Out Eval** | 22 new queries + 4 zero-result traps (`all-MiniLM-L6-v2` / `multilingual-e5-small` @ `0.81`) | MiniLM: **`72.7%` R@1 / `81.8%` R@5**, `MRR 0.773`; Multilingual E5: **`90.9%` R@5**, `MRR 0.841`, **Zero-result false positives `0.0%` (`0/4`)** |
+| **Mixed-Domain Recovery Eval** | 28 mixed docs (Wikipedia/docs/jobs/shopping) / 24 queries, real `all-MiniLM-L6-v2` | **`100.0%` R@1 & R@5 (`MRR 1.000`)** vs `50.0%` R@1 (`MRR 0.663`) at `25%` partial embedding coverage |
 | **Multi-Chunk Vault Migration** | Full 14-table schema (~2.33 chunks/doc, `600k` PBKDF2 + AES-GCM) | `1k`: enable `10.97 s` / warm p95 `24.5 ms`; **`5k` (91.9k rows)**: enable **`34.59 s`**, disable **`44.61 s`**, warm p95 **`104.1 ms`**; **`10k` (183.7k rows)**: enable `93.83 s`, warm p95 **`217.7 ms`** |
 | **Synthetic Scale (100k)** | Synthetic single-vector `int8_q1` dataset (retrieval scalability only) | `25k`: `114.0 ms` p95 · `50k`: **`222.6 ms`** p95 · `100k`: **`300.2 ms`** p95 (`46.16 MB` vector cache) |
 
@@ -105,9 +106,9 @@ Measured inside isolated Chromium (`HeadlessChrome/159.0.0.0`; full tables and m
 
 | Browser | Verification Method | Status |
 |---|---|---|
-| **Chromium (`159`)** | Automated Playwright 3-spec E2E (lifecycle, Vault restart/lock, offline MiniLM `0` external requests) + `320–500 px` responsive UI audit | **Fully Verified (Automated)** |
-| **Microsoft Edge (`Edg/159`)** | Automated isolated profile verification ([benchmarks/cross-browser-verify.mjs](benchmarks/cross-browser-verify.mjs)) + `320 px` overflow=`0` | **Automated Verification Passed** |
-| **Brave Browser (`159`)** | Automated isolated profile verification + `320 px` overflow=`0` | **Automated Verification Passed** |
+| **Chromium (`159`)** | Automated Playwright 4-spec E2E (lifecycle, Vault restart/lock, >64-chunk batched indexing + Repair, offline MiniLM `0` external requests, `320–520 px` zero overflow) | **Fully Verified (Automated)** |
+| **Microsoft Edge (`Edg/159`)** | Automated isolated profile verification ([benchmarks/cross-browser-verify.mjs](benchmarks/cross-browser-verify.mjs)) + `320–520 px` zero overflow/clipping | **Automated Verification Passed** |
+| **Brave Browser (`159`)** | Automated isolated profile verification + `320–520 px` zero overflow/clipping | **Automated Verification Passed** |
 | **Google Chrome (Desktop)** | Branded binary blocks headless CLI `--load-extension` (`Timeout waiting for serviceworker`) | **Manual Verification Required** |
 
 See [docs/BROWSER_COMPATIBILITY.md](docs/BROWSER_COMPATIBILITY.md) for the manual verification checklist (toolbar pinning, `Alt+Shift+R`, `rw` omnibox).
@@ -116,29 +117,29 @@ See [docs/BROWSER_COMPATIBILITY.md](docs/BROWSER_COMPATIBILITY.md) for the manua
 
 ## Installation & Local Development
 
-### Install as Beta Tester (Unpacked ZIP)
-1. Download the pre-release ZIP (`rewind-extension-0.7.0-chrome.zip`) and verify its SHA-256 checksum from [GitHub Releases](https://github.com/yatinkaushik/rewind/releases).
-2. Extract it to a permanent folder on your computer.
-3. Open `chrome://extensions`, `edge://extensions`, or `brave://extensions`, enable **Developer mode**, click **Load unpacked**, and select the extracted folder (detailed guide: [docs/INSTALLATION.md](docs/INSTALLATION.md)).
+### Install or Update Unpacked Beta ZIP (Preserving Existing Data)
+1. Download the pre-release ZIP (`rewind-extension-0.7.1-chrome.zip`) and verify its SHA-256 checksum from [GitHub Releases](https://github.com/yatinkaushik/rewind/releases).
+2. **Fresh install:** Extract it to a permanent folder and load via `chrome://extensions`, `edge://extensions`, or `brave://extensions` (**Developer mode -> Load unpacked**).
+3. **Updating an existing unpacked install without losing IndexedDB data:** Do **not** click **Remove** on the extension card (removing wipes browser `IndexedDB`!). Instead, extract the new ZIP over the **same existing unpacked folder path**, click **Reload (`↻`)** on `chrome://extensions` / `brave://extensions` / `edge://extensions`, then open **Settings -> Warm Up Model** (or **Repair Semantic Index** to backfill any unembedded chunks while keeping all saved pages and conversations intact — detailed guide: [docs/INSTALLATION.md](docs/INSTALLATION.md)).
 
 ### Build & Test Locally from Source
 Requires **Node.js 22+** (tested on `v24.14.0`) and **pnpm 10+**:
 ```bash
 pnpm install --frozen-lockfile
 pnpm typecheck     # Strict TypeScript check
-pnpm test          # Vitest unit, integration, stress & adversarial security suites (76 tests)
+pnpm test          # Vitest unit, integration, stress & adversarial security suites (84 tests)
 pnpm build         # Build production MV3 extension (.output/chrome-mv3/)
-pnpm test:e2e      # Playwright Chromium E2E, Vault E2E & offline MiniLM inference (3 specs)
+pnpm test:e2e      # Playwright Chromium E2E, Vault E2E, >64-chunk repair & offline MiniLM (4 specs)
 pnpm audit --prod  # Production dependency vulnerability check
-pnpm zip           # Build distributable extension ZIP (.output/rewind-extension-0.7.0-chrome.zip)
+pnpm zip           # Build distributable extension ZIP (.output/rewind-extension-0.7.1-chrome.zip)
 ```
 
 ---
 
 ## Testing & Verification Summary
 
-- **Vitest (`19/19` files, `76/76` passed):** Covers DOM capture/fallback, privacy/secret redaction, BM25 + RRF + quantization, query parsing, PDF extraction, smart clustering, sessions, page version diffs, knowledge graph, `.rwbackup`/`.rwvault` backups, concurrency/retry/quota stress tests, Chrome `LanguageModel` contract/abort guards, and 12 adversarial Vault lock/race/canary suites.
-- **Playwright Chromium E2E (`3/3` passed):** Full onboarding-to-deletion lifecycle (`23.3s`), Encrypted Vault lock/unlock/restart persistence (`9.8s`), and real `Xenova/all-MiniLM-L6-v2` offline verification confirming `0` external network requests (`20.8s`).
+- **Vitest (`20/20` files, `84/84` passed):** Covers DOM capture & HTML entity normalization, privacy/AI-chat exclusions & cascading domain deletion, secret redaction, BM25 + RRF + quantization, query parsing, PDF extraction, smart clustering, sessions, page version diffs, knowledge graph, `.rwbackup`/`.rwvault` backups, concurrency/retry/quota/repair stress tests, Chrome `LanguageModel` contract/abort guards, and 12 adversarial Vault lock/race/canary suites.
+- **Playwright Chromium E2E (`4/4` passed):** Full onboarding-to-deletion lifecycle (`29.1s`), Encrypted Vault lock/unlock/restart persistence (`24.0s`), real `Xenova/all-MiniLM-L6-v2` offline verification confirming `0` external network requests (`25.0s`), and `v0.7.1` beta fixes suite covering `>64`-chunk (`89`-chunk) batched indexing, **Repair Semantic Index**, live model status sync, HTML entity snippet normalization, `320–520 px` zero overflow across all tabs, and confirmed domain deletion (`1.5m`).
 
 ---
 

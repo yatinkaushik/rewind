@@ -51,6 +51,8 @@ export const SettingsView: React.FC = () => {
     settings,
     vaultStatus,
     modelStatus,
+    indexingDiagnostics,
+    isRepairingIndex,
     storageStats,
     blockedDomains,
     activeTabDomain,
@@ -60,7 +62,10 @@ export const SettingsView: React.FC = () => {
     toggleSiteRecording,
     addBlockedDomain,
     removeBlockedDomain,
+    countDomainMemories,
+    deleteDomainMemories,
     warmupEmbeddings,
+    repairSemanticIndex,
     switchEmbeddingModel,
     importHistory,
     exportData,
@@ -77,6 +82,11 @@ export const SettingsView: React.FC = () => {
   } = useRewindStore();
 
   const [newBlockDomain, setNewBlockDomain] = useState('');
+  const [pendingDomainCleanup, setPendingDomainCleanup] = useState<{
+    domain: string;
+    documentCount: number;
+  } | null>(null);
+  const [deletingDomain, setDeletingDomain] = useState(false);
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [persistKey, setPersistKey] = useState(Boolean(settings?.persistGeminiKeyLocally));
   const [statusNote, setStatusNote] = useState<string | null>(null);
@@ -123,9 +133,57 @@ export const SettingsView: React.FC = () => {
 
   const handleAddBlock = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newBlockDomain.trim()) return;
-    await addBlockedDomain(newBlockDomain.trim());
+    const candidate = newBlockDomain.trim();
+    if (!candidate) return;
+    await addBlockedDomain(candidate);
     setNewBlockDomain('');
+    try {
+      const check = await countDomainMemories(candidate);
+      if (check.documentCount > 0) {
+        setPendingDomainCleanup(check);
+      }
+    } catch {
+      // Ignore if vault is locked or count unavailable
+    }
+  };
+
+  const handleInspectDomainCleanup = async (rawDomain: string) => {
+    const clean = rawDomain.trim();
+    if (!clean) return;
+    try {
+      const check = await countDomainMemories(clean);
+      setPendingDomainCleanup(check);
+    } catch (err) {
+      setStatusNote(err instanceof Error ? err.message : 'Unable to inspect domain memories.');
+    }
+  };
+
+  const handleConfirmDeleteDomain = async () => {
+    if (!pendingDomainCleanup) return;
+    setDeletingDomain(true);
+    try {
+      const res = await deleteDomainMemories(pendingDomainCleanup.domain);
+      setStatusNote(
+        `Deleted ${res.deletedDocuments} saved page(s), visits, chunks, embeddings, versions, and related citations for ${res.domain}.`,
+      );
+      setPendingDomainCleanup(null);
+    } catch (err) {
+      setStatusNote(err instanceof Error ? err.message : 'Failed to delete domain memories.');
+    } finally {
+      setDeletingDomain(false);
+    }
+  };
+
+  const handleRepairIndex = async () => {
+    setStatusNote(null);
+    try {
+      const res = await repairSemanticIndex();
+      setStatusNote(
+        `Semantic index check complete: ${res.requeuedFailed} failed job(s) reset, ${res.backfilledDocs} unembedded page(s) queued. Progress: ${res.diagnostics.embeddedChunks}/${res.diagnostics.eligibleChunks} chunks.`,
+      );
+    } catch (err) {
+      setStatusNote(err instanceof Error ? err.message : 'Semantic index repair failed.');
+    }
   };
 
   const handleImportHistory = async () => {
@@ -620,11 +678,12 @@ export const SettingsView: React.FC = () => {
         </div>
 
         <label className="flex items-center justify-between gap-2 cursor-pointer">
-          <div>
+          <div className="min-w-0">
             <p className="font-medium">Automatic sensitive-site exclusions</p>
             <p className="text-[11px] text-[var(--rw-text-muted)]">
-              Excludes banking, webmail, private messaging, auth, checkout, and password fields.
-              Incognito windows are never recorded.
+              Excludes private AI chats (ChatGPT, Claude, Gemini, Copilot, Perplexity, etc.), banking,
+              webmail, private messaging, auth, checkout, and password fields. Incognito windows are
+              never recorded.
             </p>
           </div>
           <input
@@ -635,18 +694,18 @@ export const SettingsView: React.FC = () => {
           />
         </label>
 
-        <form onSubmit={handleAddBlock} className="flex gap-1.5">
+        <form onSubmit={handleAddBlock} className="flex gap-1.5 min-w-0">
           <input
             type="text"
             value={newBlockDomain}
             onChange={(e) => setNewBlockDomain(e.target.value)}
-            placeholder="Block domain (e.g. internal.corp)"
+            placeholder="Block domain (e.g. chatgpt.com)"
             aria-label="Add blocked domain"
-            className="flex-1 px-2.5 py-1.5 rounded border border-[var(--rw-border)] bg-[var(--rw-bg)] text-[var(--rw-text)]"
+            className="flex-1 min-w-0 px-2.5 py-1.5 rounded border border-[var(--rw-border)] bg-[var(--rw-bg)] text-[var(--rw-text)]"
           />
           <button
             type="submit"
-            className="px-2.5 py-1.5 rounded bg-[var(--rw-accent)] text-[var(--rw-accent-fg)] font-medium inline-flex items-center gap-1 cursor-pointer"
+            className="px-2.5 py-1.5 rounded bg-[var(--rw-accent)] text-[var(--rw-accent-fg)] font-medium inline-flex items-center gap-1 cursor-pointer shrink-0"
           >
             <Plus className="w-3.5 h-3.5" />
             Add
@@ -658,19 +717,70 @@ export const SettingsView: React.FC = () => {
             {blockedDomains.map((b) => (
               <span
                 key={b.domain}
-                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--rw-surface-muted)] border border-[var(--rw-border)] text-[11px]"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--rw-surface-muted)] border border-[var(--rw-border)] text-[11px] max-w-full"
               >
-                {b.domain}
+                <span className="truncate">{b.domain}</span>
+                <button
+                  type="button"
+                  onClick={() => void handleInspectDomainCleanup(b.domain)}
+                  title={`Delete previously captured pages for ${b.domain}`}
+                  aria-label={`Delete stored memories for ${b.domain}`}
+                  className="text-[var(--rw-text-muted)] hover:text-red-600 cursor-pointer shrink-0"
+                >
+                  <Trash2 className="w-3 h-3" />
+                </button>
                 <button
                   type="button"
                   onClick={() => void removeBlockedDomain(b.domain)}
                   aria-label={`Remove ${b.domain}`}
-                  className="text-[var(--rw-text-muted)] hover:text-[var(--rw-text)] cursor-pointer"
+                  className="text-[var(--rw-text-muted)] hover:text-[var(--rw-text)] cursor-pointer shrink-0"
                 >
                   <X className="w-3 h-3" />
                 </button>
               </span>
             ))}
+          </div>
+        )}
+
+        {pendingDomainCleanup && (
+          <div className="p-2.5 rounded border border-red-300 dark:border-red-900 bg-red-50 dark:bg-red-950/30 space-y-2 text-[11px]">
+            <p className="text-red-900 dark:text-red-200 leading-relaxed">
+              {pendingDomainCleanup.documentCount > 0 ? (
+                <>
+                  Found <strong>{pendingDomainCleanup.documentCount}</strong> saved page(s) matching{' '}
+                  <strong className="break-all">{pendingDomainCleanup.domain}</strong>. Removing a domain
+                  deletes its captured documents, visits, chunks, embeddings, page versions, and linked
+                  Ask AI citations permanently.
+                </>
+              ) : (
+                <>
+                  No previously captured pages found for{' '}
+                  <strong className="break-all">{pendingDomainCleanup.domain}</strong>. Future captures
+                  remain blocked.
+                </>
+              )}
+            </p>
+            <div className="flex flex-wrap gap-1.5">
+              {pendingDomainCleanup.documentCount > 0 && (
+                <button
+                  type="button"
+                  disabled={deletingDomain}
+                  onClick={() => void handleConfirmDeleteDomain()}
+                  className="px-2.5 py-1 rounded bg-red-600 text-white font-medium hover:bg-red-700 disabled:opacity-50 cursor-pointer"
+                >
+                  {deletingDomain
+                    ? 'Deleting…'
+                    : `Delete ${pendingDomainCleanup.documentCount} Page(s)`}
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => setPendingDomainCleanup(null)}
+                className="px-2.5 py-1 rounded border border-[var(--rw-border)] bg-[var(--rw-bg)] cursor-pointer"
+              >
+                {pendingDomainCleanup.documentCount > 0 ? 'Keep Existing' : 'Dismiss'}
+              </button>
+            </div>
           </div>
         )}
       </section>
@@ -682,12 +792,14 @@ export const SettingsView: React.FC = () => {
           <h2 className="text-sm font-semibold">Local AI & Storage</h2>
         </div>
 
-        <div className="p-2.5 rounded bg-[var(--rw-surface-muted)] space-y-1 text-[11px]">
-          <div className="flex justify-between">
-            <span className="text-[var(--rw-text-muted)]">Embedding model</span>
-            <span className="font-medium">{modelStatus?.modelId ?? settings.embeddingModel}</span>
+        <div className="p-2.5 rounded bg-[var(--rw-surface-muted)] space-y-1.5 text-[11px] min-w-0">
+          <div className="flex items-start justify-between gap-2 min-w-0">
+            <span className="text-[var(--rw-text-muted)] shrink-0">Embedding model</span>
+            <span className="font-medium text-right break-all">
+              {modelStatus?.modelId ?? settings.embeddingModel}
+            </span>
           </div>
-          <div className="flex justify-between">
+          <div className="flex items-center justify-between gap-2">
             <span className="text-[var(--rw-text-muted)]">Model status</span>
             <span className="font-medium capitalize">
               {modelStatus?.state.replace('_', ' ') ?? 'idle'}
@@ -698,20 +810,66 @@ export const SettingsView: React.FC = () => {
           </div>
           {storageStats && (
             <>
-              <div className="flex justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <span className="text-[var(--rw-text-muted)]">Saved pages / chunks</span>
-                <span>
+                <span className="text-right">
                   {storageStats.documentCount} pages · {storageStats.chunkCount} chunks (
                   {storageStats.embeddingCount} embedded)
                 </span>
               </div>
-              <div className="flex justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <span className="text-[var(--rw-text-muted)]">Storage usage</span>
-                <span>
+                <span className="text-right">
                   {formatBytes(storageStats.estimatedBytes)} / {settings.storageBudgetMb} MB budget
                 </span>
               </div>
             </>
+          )}
+          {indexingDiagnostics && (
+            <div className="pt-1.5 mt-1 border-t border-[var(--rw-border)] space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[var(--rw-text-muted)]">Semantic coverage</span>
+                <span className="font-medium">
+                  {indexingDiagnostics.embeddedChunks}/{indexingDiagnostics.eligibleChunks} eligible (
+                  {indexingDiagnostics.progressPct}%)
+                </span>
+              </div>
+              <div className="w-full h-1.5 rounded-full bg-[var(--rw-border)] overflow-hidden">
+                <div
+                  className="h-full bg-[var(--rw-accent)] transition-all duration-200"
+                  style={{ width: `${indexingDiagnostics.progressPct}%` }}
+                />
+              </div>
+              <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[10px] text-[var(--rw-text-muted)]">
+                <span>Pending: {indexingDiagnostics.pendingChunks}</span>
+                <span>Processing: {indexingDiagnostics.processingChunks}</span>
+                <span>Failed: {indexingDiagnostics.failedChunks}</span>
+                <span>
+                  Skipped:{' '}
+                  {indexingDiagnostics.skippedChunks +
+                    (indexingDiagnostics.skippedReasons.history_metadata_only_docs ?? 0) +
+                    (indexingDiagnostics.skippedReasons.scanned_or_empty_pdf_docs ?? 0)}
+                </span>
+              </div>
+              {Object.keys(indexingDiagnostics.skippedReasons).length > 0 && (
+                <p className="text-[10px] text-[var(--rw-text-muted)]">
+                  Skipped breakdown:{' '}
+                  {Object.entries(indexingDiagnostics.skippedReasons)
+                    .map(([k, v]) => `${k.replace(/_/g, ' ')}: ${v}`)
+                    .join(' · ')}
+                </p>
+              )}
+              {indexingDiagnostics.lastSuccessAt && (
+                <p className="text-[10px] text-[var(--rw-text-muted)]">
+                  Last indexed: {new Date(indexingDiagnostics.lastSuccessAt).toLocaleString()}
+                </p>
+              )}
+              {indexingDiagnostics.sanitizedLastError && (
+                <p className="text-[10px] text-amber-700 dark:text-amber-300 break-words">
+                  Diagnostic note: {indexingDiagnostics.sanitizedLastError}
+                </p>
+              )}
+            </div>
           )}
         </div>
 
@@ -746,15 +904,26 @@ export const SettingsView: React.FC = () => {
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => void warmupEmbeddings()}
-          className="w-full py-1.5 px-3 rounded border border-[var(--rw-border)] hover:bg-[var(--rw-surface-muted)] font-medium cursor-pointer"
-        >
-          Initialize / Warm Up Local Embedding Model
-        </button>
+        <div className="grid grid-cols-1 min-[400px]:grid-cols-2 gap-1.5">
+          <button
+            type="button"
+            onClick={() => void warmupEmbeddings()}
+            className="py-1.5 px-2.5 rounded border border-[var(--rw-border)] hover:bg-[var(--rw-surface-muted)] font-medium cursor-pointer text-[11px]"
+          >
+            Warm Up Model
+          </button>
+          <button
+            type="button"
+            disabled={isRepairingIndex || Boolean(indexingDiagnostics?.vaultLocked)}
+            onClick={() => void handleRepairIndex()}
+            className="py-1.5 px-2.5 rounded bg-[var(--rw-accent)] text-[var(--rw-accent-fg)] font-medium disabled:opacity-50 inline-flex items-center justify-center gap-1 cursor-pointer text-[11px]"
+          >
+            <RotateCcw className="w-3 h-3 shrink-0" />
+            <span>{isRepairingIndex ? 'Repairing…' : 'Repair Semantic Index'}</span>
+          </button>
+        </div>
 
-        <div className="grid grid-cols-3 gap-2">
+        <div className="grid grid-cols-1 min-[380px]:grid-cols-3 gap-2">
           <label className="space-y-1">
             <span className="text-[11px] text-[var(--rw-text-muted)]">Retention (days)</span>
             <input
