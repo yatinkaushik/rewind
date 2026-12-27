@@ -34,6 +34,20 @@ export class KeywordPostingCache {
     this.totalPostings = 0;
   }
 
+  /**
+   * Incrementally prunes postings for one modified/deleted document so unrelated cached
+   * query terms remain hot without full-cache thrashing on every page capture.
+   */
+  invalidateDocument(documentId: string): void {
+    for (const [key, list] of this.map.entries()) {
+      const idx = list.findIndex((p) => p.documentId === documentId);
+      if (idx !== -1) {
+        this.map.delete(key);
+        this.totalPostings -= list.length;
+      }
+    }
+  }
+
   get(lookupKey: string): KeywordIndexEntry[] | undefined {
     const val = this.map.get(lookupKey);
     if (!val) return undefined;

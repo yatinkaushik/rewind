@@ -51,6 +51,20 @@ const NOISE_SELECTORS = [
   '.nav',
   '.navbar',
   '.footer',
+  '.reflist',
+  '.mw-references-wrap',
+  'ol.references',
+  '.reference',
+  '.navbox',
+  '.vertical-navbox',
+  '.sistersitebox',
+  '.catlinks',
+  '.mw-editsection',
+  '[role="doc-bibliography"]',
+  '.bibliography',
+  '#References',
+  '#Bibliography',
+  '#External_links',
 ];
 
 const PAYMENT_OR_AUTH_FIELD_HINTS =
@@ -195,7 +209,15 @@ function normalizeExtractedText(raw: string): string {
     deduped.push(line);
   }
 
-  return deduped.join('\n').trim();
+  let result = deduped.join('\n').trim();
+  // Strip trailing bibliography / references / external links sections when substantial article prose precedes them
+  const trailingSectionMatch = result.match(
+    /\n\n(?:References|Bibliography|Further reading|External links|Citations|Footnotes|Works cited)\s*:?\s*(?:\n|$)/i,
+  );
+  if (trailingSectionMatch && trailingSectionMatch.index !== undefined && trailingSectionMatch.index >= 350) {
+    result = result.slice(0, trailingSectionMatch.index).trim();
+  }
+  return result;
 }
 
 function collectCssHiddenElementPaths(doc: Document): Set<Element> {
@@ -294,9 +316,9 @@ export function extractPageContent(
 
   try {
     const readabilityClone = cloneWithoutHiddenAndInputs(doc);
-    // Remove forms, editable user areas, and hidden DOM elements before Readability
+    // Remove forms, editable user areas, reference lists, and hidden DOM elements before Readability
     for (const el of readabilityClone.querySelectorAll(
-      'form, input, textarea, select, [contenteditable], [role="textbox"], [hidden], [aria-hidden="true"], [style*="display:none"], [style*="display: none"], [style*="visibility:hidden"], [style*="visibility: hidden"], .sr-only, .visually-hidden',
+      'form, input, textarea, select, [contenteditable], [role="textbox"], [hidden], [aria-hidden="true"], [style*="display:none"], [style*="display: none"], [style*="visibility:hidden"], [style*="visibility: hidden"], .sr-only, .visually-hidden, .reflist, .mw-references-wrap, ol.references, .navbox, .catlinks, .mw-editsection, [role="doc-bibliography"], .bibliography, #References, #Bibliography, #External_links',
     )) {
       el.remove();
     }

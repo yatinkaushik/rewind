@@ -208,14 +208,14 @@ export const CollectionsView: React.FC = () => {
   return (
     <div className="flex flex-col h-full">
       <div className="p-3 border-b border-[var(--rw-border)] bg-[var(--rw-surface)] space-y-2.5">
-        <form onSubmit={(e) => void handleCreate(e)} className="flex gap-1.5">
+        <form onSubmit={(e) => void handleCreate(e)} className="flex gap-1.5 min-w-0">
           <input
             type="text"
             value={newName}
             onChange={(e) => setNewName(e.target.value)}
             placeholder="New collection (e.g. Docker Reading)"
             aria-label="New collection name"
-            className="flex-1 px-2.5 py-1.5 text-xs rounded-lg border border-[var(--rw-border)] bg-[var(--rw-bg)] text-[var(--rw-text)]"
+            className="flex-1 min-w-0 px-2.5 py-1.5 text-xs rounded-lg border border-[var(--rw-border)] bg-[var(--rw-bg)] text-[var(--rw-text)]"
           />
           <button
             type="submit"

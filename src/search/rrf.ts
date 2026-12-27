@@ -39,7 +39,16 @@ export function extractBestSnippet(
   queryTerms: string[],
   maxLength = 220,
 ): string {
-  const rawSource = (bestChunkText || doc.text || doc.description || doc.title).trim();
+  let rawSource = (bestChunkText || doc.text || doc.description || doc.title).trim();
+  // Avoid displaying bibliography/reference blocks when prose text exists earlier in the document
+  if (!bestChunkText && doc.text) {
+    const refMatch = doc.text.match(
+      /\n\n(?:References|Bibliography|Further reading|External links|Citations|Works cited)\s*:?\s*(?:\n|$)/i,
+    );
+    if (refMatch && refMatch.index !== undefined && refMatch.index >= 240) {
+      rawSource = doc.text.slice(0, refMatch.index).trim();
+    }
+  }
   const sourceText = normalizeHtmlEntitiesToPlainText(rawSource);
   if (!sourceText) return doc.url;
 
@@ -100,7 +109,8 @@ export function fuseResultsRrf(input: RrfFusionInput): FusedCandidate[] {
     const sem = semRank.get(docId);
 
     // Gate pure-semantic tails below model-calibrated confidence floor
-    if (!kw && sem && sem.hit.score < semanticOnlyFloor) {
+    const hasSemanticSupport = Boolean(sem && sem.hit.score >= semanticOnlyFloor);
+    if (!kw && sem && !hasSemanticSupport) {
       continue;
     }
 
@@ -161,6 +171,17 @@ export function fuseResultsRrf(input: RrfFusionInput): FusedCandidate[] {
       }
     }
     const entitySignal = Math.min(0.0064, entityHits * 0.0032);
+
+    // Drop single-word incidental hits on multi-term queries with zero semantic/phrase support
+    if (
+      kw &&
+      !hasSemanticSupport &&
+      !hasExactPhrase &&
+      ((totalQueryTerms >= 3 && kwCoverage < 0.34 && titleMatches === 0 && entityHits === 0) ||
+        (totalQueryTerms >= 4 && kw.match.matchedTerms.length <= 1 && coreTitleCoverage < 0.5))
+    ) {
+      continue;
+    }
 
     // Metadata tie-breakers kept smaller than primary relevance & rank gaps
     const ageDays = Math.max(0, (now - doc.lastVisitedAt) / (24 * 60 * 60 * 1000));

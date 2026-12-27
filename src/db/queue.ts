@@ -5,9 +5,18 @@ import { assignDocumentToAutoCollection } from '@/search/clustering';
 import { updateKnowledgeGraphForDocument } from '@/search/knowledge-graph';
 import type { ChunkRecord, IndexingJobRecord } from '@/types/domain';
 
+export interface EmbedJobContext {
+  touchLock: () => Promise<void>;
+  saveBatch: (
+    model: string,
+    pairs: Array<{ chunkId: string; vector: Float32Array }>,
+  ) => Promise<void>;
+}
+
 export type EmbedChunksHandler = (
   documentId: string,
   chunks: ChunkRecord[],
+  context?: EmbedJobContext,
 ) => Promise<{ model: string; vectors: Float32Array[] }>;
 
 export interface QueueProcessorOptions {
@@ -194,7 +203,8 @@ export class DurableIndexingQueue {
       );
       decodedChunks.sort((a, b) => a.chunkIndex - b.chunkIndex);
 
-      if (decodedChunks.length === 0) {
+      const nonEmptyChunks = decodedChunks.filter((c) => c.text.trim().length > 0);
+      if (nonEmptyChunks.length === 0) {
         await this.db.indexingJobs.update(job.id, {
           status: 'completed',
           updatedAt: this.now(),
@@ -202,8 +212,75 @@ export class DurableIndexingQueue {
         return true;
       }
 
+      // Support incremental checkpointing & crash resume on very large (500–1000+ chunk) jobs
+      const settings = await this.repo.getSettings();
+      const existingRawEmbs = await this.db.embeddings
+        .where('documentId')
+        .equals(job.documentId)
+        .toArray();
+      const existingDecodedEmbs = await Promise.all(
+        existingRawEmbs.map((e) => this.repo.vault.decodeEmbedding(e)),
+      );
+      const validChunkSet = new Set(nonEmptyChunks.map((c) => c.id));
+      const alreadyEmbeddedIds = new Set<string>();
+      for (const emb of existingDecodedEmbs) {
+        if (emb.model === settings.embeddingModel && validChunkSet.has(emb.chunkId)) {
+          alreadyEmbeddedIds.add(emb.chunkId);
+        }
+      }
+
+      const chunksToEmbed =
+        alreadyEmbeddedIds.size > 0
+          ? nonEmptyChunks.filter((c) => !alreadyEmbeddedIds.has(c.id))
+          : nonEmptyChunks;
+
       const startVaultEpoch = this.repo.vault.getLockEpoch();
-      const { model, vectors } = await this.embedHandler(job.documentId, decodedChunks);
+
+      if (chunksToEmbed.length === 0) {
+        await this.db.documents.update(job.documentId, {
+          embeddedChunkCount: nonEmptyChunks.length,
+          indexingStatus: 'fully_indexed',
+        });
+        await this.db.indexingJobs.update(job.id, {
+          status: 'completed',
+          lockedAt: undefined,
+          lastError: undefined,
+          updatedAt: this.now(),
+        });
+        return true;
+      }
+
+      const batchSavedChunkIds = new Set<string>();
+      const touchLock = async (): Promise<void> => {
+        this.repo.vault.assertUnlockedEpoch(startVaultEpoch);
+        const nowTick = this.now();
+        await this.db.indexingJobs.update(job.id, {
+          lockedAt: nowTick,
+          updatedAt: nowTick,
+        });
+      };
+
+      const saveBatch = async (
+        model: string,
+        pairs: Array<{ chunkId: string; vector: Float32Array }>,
+      ): Promise<void> => {
+        this.repo.vault.assertUnlockedEpoch(startVaultEpoch);
+        const [latestDoc, latestJob] = await Promise.all([
+          this.db.documents.get(job.documentId),
+          this.db.indexingJobs.get(job.id),
+        ]);
+        if (!latestDoc || latestJob?.status === 'cancelled') {
+          throw new Error('Job cancelled or source document deleted');
+        }
+        await this.repo.upsertChunkEmbeddingBatch(job.documentId, model, pairs);
+        for (const p of pairs) batchSavedChunkIds.add(p.chunkId);
+        await touchLock();
+      };
+
+      const { model, vectors } = await this.embedHandler(job.documentId, chunksToEmbed, {
+        touchLock,
+        saveBatch,
+      });
       this.repo.vault.assertUnlockedEpoch(startVaultEpoch);
 
       // Verify document & job were not cancelled/deleted while embedding ran
@@ -217,18 +294,27 @@ export class DurableIndexingQueue {
         return false;
       }
 
-      if (vectors.length !== decodedChunks.length) {
+      if (vectors.length !== chunksToEmbed.length) {
         throw new Error(
-          `Embedding count mismatch: expected ${decodedChunks.length}, got ${vectors.length}`,
+          `Embedding count mismatch: expected ${chunksToEmbed.length}, got ${vectors.length}`,
         );
       }
 
-      const pairs = decodedChunks.map((chunk, idx) => ({
-        chunkId: chunk.id,
-        vector: vectors[idx]!,
-      }));
-
-      await this.repo.saveChunkEmbeddings(job.documentId, model, pairs);
+      // Only persist remaining vectors not already saved via incremental checkpoints
+      const remainingPairs: Array<{ chunkId: string; vector: Float32Array }> = [];
+      for (let idx = 0; idx < chunksToEmbed.length; idx++) {
+        const chunk = chunksToEmbed[idx]!;
+        if (!batchSavedChunkIds.has(chunk.id)) {
+          remainingPairs.push({ chunkId: chunk.id, vector: vectors[idx]! });
+        }
+      }
+      if (remainingPairs.length > 0) {
+        if (alreadyEmbeddedIds.size > 0 || batchSavedChunkIds.size > 0) {
+          await this.repo.upsertChunkEmbeddingBatch(job.documentId, model, remainingPairs);
+        } else {
+          await this.repo.saveChunkEmbeddings(job.documentId, model, remainingPairs);
+        }
+      }
       this.repo.vault.assertUnlockedEpoch(startVaultEpoch);
       await assignDocumentToAutoCollection(
         this.db,

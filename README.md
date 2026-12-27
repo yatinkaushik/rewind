@@ -2,7 +2,7 @@
 
 > **Never lose anything you find online.**
 
-![Release](https://img.shields.io/badge/release-v0.7.1--rc.1%20pre--release-blue)
+![Release](https://img.shields.io/badge/release-v0.7.2--rc.1%20pre--release-blue)
 ![Manifest V3](https://img.shields.io/badge/Manifest-V3-green)
 ![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
 ![Storage](https://img.shields.io/badge/Storage-Local%20IndexedDB%20%2B%20AES--GCM--256-black)
@@ -92,8 +92,9 @@ Measured inside isolated Chromium (`HeadlessChrome/159.0.0.0`; full tables and m
 | **Local ONNX Inference** | Real `all-MiniLM-L6-v2` (WASM SIMD, Chrome MV3) | Cold init `5,221 ms`, cached `1,097 ms`, **query p50 `24.1 ms`**, batch `38.8 docs/s` |
 | **INT8 Quantization Impact** | Real ONNX vectors (`int8_q1` vs Float32 baseline) | **~74% vector storage savings**, **0.0% Recall@5/MRR degradation** (`100%` top-5 agreement English) |
 | **English Relevance** | 100 docs / 51 queries, real `all-MiniLM-L6-v2` | **Recall@5 `100.0%`** (`96.1%` R@1, `MRR 0.980`; held-out 15: `100%` R@1 & R@5) |
-| **Multilingual Primary** | 108 docs / 34 Hindi, Hinglish & mixed queries (`multilingual-e5-small`) | **Recall@5 `100.0%`** (`MRR 0.907`, `nDCG@5 0.900`; offline cached eval `4,649 ms`) |
-| **Unseen Held-Out Eval** | 22 new queries + 4 zero-result traps (`all-MiniLM-L6-v2` / `multilingual-e5-small` @ `0.81`) | MiniLM: **`72.7%` R@1 / `81.8%` R@5**, `MRR 0.773`; Multilingual E5: **`90.9%` R@5**, `MRR 0.841`, **Zero-result false positives `0.0%` (`0/4`)** |
+| **Multilingual Primary** | 108 docs / 34 Hindi, Hinglish & mixed queries (`multilingual-e5-small`) | **Recall@5 `100.0%`** (`MRR 0.936`, `nDCG@5 0.909`; offline cached eval `2,753–4,979 ms`) |
+| **QA 121-Doc Comparison** | 121 mixed English/Hindi/Hinglish docs, 52 queries + 4 traps + 7 Ask AI checks | MiniLM: `76.9%` R@1 / `88.5%` R@5 / **`0/4` traps** (`19.0 ms` p50); E5-Small: `85.0%` R@1 / **`100.0%` R@5 Hindi/Hinglish** (`0.917` MRR); **Ask AI 7/7 passed** |
+| **Unseen Held-Out Eval** | 22 new queries + 4 zero-result traps (`all-MiniLM-L6-v2` / `multilingual-e5-small` @ `0.81`) | MiniLM: **`72.7%` R@1 / `81.8%` R@5**, `MRR 0.773`, `0/4` traps; E5-Small: **`90.9%` R@5**, `MRR 0.841` |
 | **Mixed-Domain Recovery Eval** | 28 mixed docs (Wikipedia/docs/jobs/shopping) / 24 queries, real `all-MiniLM-L6-v2` | **`100.0%` R@1 & R@5 (`MRR 1.000`)** vs `50.0%` R@1 (`MRR 0.663`) at `25%` partial embedding coverage |
 | **Multi-Chunk Vault Migration** | Full 14-table schema (~2.33 chunks/doc, `600k` PBKDF2 + AES-GCM) | `1k`: enable `10.97 s` / warm p95 `24.5 ms`; **`5k` (91.9k rows)**: enable **`34.59 s`**, disable **`44.61 s`**, warm p95 **`104.1 ms`**; **`10k` (183.7k rows)**: enable `93.83 s`, warm p95 **`217.7 ms`** |
 | **Synthetic Scale (100k)** | Synthetic single-vector `int8_q1` dataset (retrieval scalability only) | `25k`: `114.0 ms` p95 · `50k`: **`222.6 ms`** p95 · `100k`: **`300.2 ms`** p95 (`46.16 MB` vector cache) |
@@ -106,7 +107,7 @@ Measured inside isolated Chromium (`HeadlessChrome/159.0.0.0`; full tables and m
 
 | Browser | Verification Method | Status |
 |---|---|---|
-| **Chromium (`159`)** | Automated Playwright 4-spec E2E (lifecycle, Vault restart/lock, >64-chunk batched indexing + Repair, offline MiniLM `0` external requests, `320–520 px` zero overflow) | **Fully Verified (Automated)** |
+| **Chromium (`159`)** | Automated Playwright 7-spec E2E (lifecycle, Vault restart/recovery key/`.rwvault`, 500-chunk real ONNX offscreen recovery, offline MiniLM `0` external requests, zero-leak privacy sweep, `320–520 px` zero overflow) | **Fully Verified (Automated)** |
 | **Microsoft Edge (`Edg/159`)** | Automated isolated profile verification ([benchmarks/cross-browser-verify.mjs](benchmarks/cross-browser-verify.mjs)) + `320–520 px` zero overflow/clipping | **Automated Verification Passed** |
 | **Brave Browser (`159`)** | Automated isolated profile verification + `320–520 px` zero overflow/clipping | **Automated Verification Passed** |
 | **Google Chrome (Desktop)** | Branded binary blocks headless CLI `--load-extension` (`Timeout waiting for serviceworker`) | **Manual Verification Required** |
@@ -118,7 +119,7 @@ See [docs/BROWSER_COMPATIBILITY.md](docs/BROWSER_COMPATIBILITY.md) for the manua
 ## Installation & Local Development
 
 ### Install or Update Unpacked Beta ZIP (Preserving Existing Data)
-1. Download the pre-release ZIP (`rewind-extension-0.7.1-chrome.zip`) and verify its SHA-256 checksum from [GitHub Releases](https://github.com/yatinkaushik/rewind/releases).
+1. Download the pre-release ZIP (`rewind-extension-0.7.2-chrome.zip`) and verify its SHA-256 checksum from [GitHub Releases](https://github.com/yatinkaushik/rewind/releases).
 2. **Fresh install:** Extract it to a permanent folder and load via `chrome://extensions`, `edge://extensions`, or `brave://extensions` (**Developer mode -> Load unpacked**).
 3. **Updating an existing unpacked install without losing IndexedDB data:** Do **not** click **Remove** on the extension card (removing wipes browser `IndexedDB`!). Instead, extract the new ZIP over the **same existing unpacked folder path**, click **Reload (`↻`)** on `chrome://extensions` / `brave://extensions` / `edge://extensions`, then open **Settings -> Warm Up Model** (or **Repair Semantic Index** to backfill any unembedded chunks while keeping all saved pages and conversations intact — detailed guide: [docs/INSTALLATION.md](docs/INSTALLATION.md)).
 
@@ -127,19 +128,19 @@ Requires **Node.js 22+** (tested on `v24.14.0`) and **pnpm 10+**:
 ```bash
 pnpm install --frozen-lockfile
 pnpm typecheck     # Strict TypeScript check
-pnpm test          # Vitest unit, integration, stress & adversarial security suites (84 tests)
+pnpm test          # Vitest unit, integration, stress & adversarial security suites (92 tests)
 pnpm build         # Build production MV3 extension (.output/chrome-mv3/)
-pnpm test:e2e      # Playwright Chromium E2E, Vault E2E, >64-chunk repair & offline MiniLM (4 specs)
+pnpm test:e2e      # Playwright Chromium E2E, Vault E2E, 500-chunk ONNX recovery & offline MiniLM (7 specs)
 pnpm audit --prod  # Production dependency vulnerability check
-pnpm zip           # Build distributable extension ZIP (.output/rewind-extension-0.7.1-chrome.zip)
+pnpm zip           # Build distributable extension ZIP (.output/rewind-extension-0.7.2-chrome.zip)
 ```
 
 ---
 
 ## Testing & Verification Summary
 
-- **Vitest (`20/20` files, `84/84` passed):** Covers DOM capture & HTML entity normalization, privacy/AI-chat exclusions & cascading domain deletion, secret redaction, BM25 + RRF + quantization, query parsing, PDF extraction, smart clustering, sessions, page version diffs, knowledge graph, `.rwbackup`/`.rwvault` backups, concurrency/retry/quota/repair stress tests, Chrome `LanguageModel` contract/abort guards, and 12 adversarial Vault lock/race/canary suites.
-- **Playwright Chromium E2E (`4/4` passed):** Full onboarding-to-deletion lifecycle (`29.1s`), Encrypted Vault lock/unlock/restart persistence (`24.0s`), real `Xenova/all-MiniLM-L6-v2` offline verification confirming `0` external network requests (`25.0s`), and `v0.7.1` beta fixes suite covering `>64`-chunk (`89`-chunk) batched indexing, **Repair Semantic Index**, live model status sync, HTML entity snippet normalization, `320–520 px` zero overflow across all tabs, and confirmed domain deletion (`1.5m`).
+- **Vitest (`22/22` files, `92/92` passed):** Covers DOM capture & HTML entity normalization, privacy/AI-chat exclusions & cascading domain deletion, secret redaction, Unicode Devanagari tokenization + BM25 + RRF + quantization, query parsing, PDF extraction, smart clustering, sessions, page version diffs, knowledge graph, `.rwbackup`/`.rwvault` backups, boundary chunk sizes (`1..1000`) & checkpointed crash-recovery indexing invariants, Ask AI topic-switch/evidence grounding, concurrency/retry/quota/repair stress tests, Chrome `LanguageModel` contract/abort guards, and 12 adversarial Vault lock/race/canary suites.
+- **Playwright Chromium E2E (`7/7` passed):** Covers onboarding-to-deletion lifecycle, Encrypted Vault lock/unlock/restart + 256-bit Recovery Key reset + `.rwvault` export/merge restore, real `Xenova/all-MiniLM-L6-v2` offline verification (`0` external requests), `>64`-chunk (`89`-chunk) repair + `500`-chunk real ONNX offscreen-termination recovery, multi-table IndexedDB privacy zero-leakage sweep (`ChatGPT`, `Claude`, `Gemini`, `Copilot`, `Perplexity`, banking, checkout, URL tokens), synthetic PDF `#page=` citation & corrupt PDF error, inline `FolderPlus` topic picker, Ask AI grounding/topic-switch/insufficient evidence, and `320–520 px` light/dark zero overflow.
 
 ---
 

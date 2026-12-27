@@ -86,16 +86,51 @@ const STOPWORDS = new Set([
   'where',
   'why',
   'how',
+  // Hindi grammatical particles / helpers (keep domain nouns/adjectives)
+  'में',
+  'के',
+  'की',
+  'का',
+  'को',
+  'से',
+  'पर',
+  'है',
+  'हैं',
+  'था',
+  'थे',
+  'थी',
+  'और',
+  'या',
+  'एक',
+  'यह',
+  'वह',
+  'इस',
+  'उस',
+  'जो',
+  'कि',
+  'क्या',
+  'क्यों',
+  'कैसे',
+  'कब',
+  'कहाँ',
+  'लिए',
+  'वाले',
+  'वाला',
+  'वाली',
+  'भी',
+  'ही',
+  'तो',
+  'ने',
 ]);
 
 /**
- * Tokenizes text for BM25 keyword retrieval while preserving identifiers,
- * numbers (prices, stipends, ports, error codes), and hyphenated technical terms.
+ * Tokenizes text for BM25 keyword retrieval while preserving Unicode words (e.g. Hindi Devanagari),
+ * identifiers, numbers (prices, stipends, ports, error codes), and hyphenated technical terms.
  */
 export function tokenizeText(text: string, options: { removeStopwords?: boolean } = {}): string[] {
   const removeStopwords = options.removeStopwords ?? true;
-  const lower = text.toLowerCase();
-  const rawTokens = lower.match(/[a-z0-9]+(?:[._-][a-z0-9]+)*/g) ?? [];
+  const lower = text.normalize('NFKC').toLowerCase();
+  const rawTokens = lower.match(/[\p{L}\p{N}\p{M}]+(?:[._-][\p{L}\p{N}\p{M}]+)*/gu) ?? [];
   const tokens: string[] = [];
 
   for (const tok of rawTokens) {

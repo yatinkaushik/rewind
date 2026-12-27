@@ -3,6 +3,7 @@ import {
   ExternalLink,
   FileText,
   Filter,
+  FolderPlus,
   Loader2,
   Network,
   Search,
@@ -124,6 +125,7 @@ export const SearchView: React.FC = () => {
   const [showFilters, setShowFilters] = useState(false);
   const [showPdfDrawer, setShowPdfDrawer] = useState(false);
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const [topicPickerDocId, setTopicPickerDocId] = useState<string | null>(null);
   const [expandedRelatedDocId, setExpandedRelatedDocId] = useState<string | null>(null);
   const [relatedByDoc, setRelatedByDoc] = useState<Record<string, RelatedMemoryItem[]>>({});
   const [loadingRelatedDocId, setLoadingRelatedDocId] = useState<string | null>(null);
@@ -375,7 +377,7 @@ export const SearchView: React.FC = () => {
                 }
                 placeholder="Filter domain (e.g. github.com)"
                 aria-label="Filter by domain"
-                className="flex-1 px-2 py-1.5 rounded border border-[var(--rw-border)] bg-[var(--rw-bg)] text-[var(--rw-text)]"
+                className="flex-1 min-w-0 px-2 py-1.5 rounded border border-[var(--rw-border)] bg-[var(--rw-bg)] text-[var(--rw-text)]"
               />
               {hasActiveFilters && (
                 <button
@@ -590,23 +592,25 @@ export const SearchView: React.FC = () => {
                     </button>
                   )}
                   {collections.length > 0 && (
-                    <select
-                      aria-label={`Add ${res.document.title} to collection`}
-                      defaultValue=""
-                      onChange={(e) => {
-                        const colId = e.target.value;
-                        e.target.value = '';
-                        if (colId) void addToCollection(colId, res.document.id);
-                      }}
-                      className="max-w-[76px] px-1 py-0.5 rounded border border-[var(--rw-border)] bg-[var(--rw-bg)] text-[10px] text-[var(--rw-text-muted)] cursor-pointer"
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setTopicPickerDocId((prev) =>
+                          prev === res.document.id ? null : res.document.id,
+                        )
+                      }
+                      title="Add to topic collection"
+                      aria-label={`Add ${res.document.title} to topic`}
+                      aria-expanded={topicPickerDocId === res.document.id}
+                      className={cn(
+                        'p-1.5 rounded hover:bg-[var(--rw-surface-muted)] cursor-pointer',
+                        topicPickerDocId === res.document.id
+                          ? 'text-[var(--rw-text)] bg-[var(--rw-surface-muted)]'
+                          : 'text-[var(--rw-text-muted)] hover:text-[var(--rw-text)]',
+                      )}
                     >
-                      <option value="">+ Topic</option>
-                      {collections.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          {c.name}
-                        </option>
-                      ))}
-                    </select>
+                      <FolderPlus className="w-3.5 h-3.5" />
+                    </button>
                   )}
                   <button
                     type="button"
@@ -655,6 +659,37 @@ export const SearchView: React.FC = () => {
                   )}
                 </div>
               </div>
+
+              {topicPickerDocId === res.document.id && collections.length > 0 && (
+                <div className="mt-2 pt-2 border-t border-[var(--rw-border)] space-y-1.5 text-[11px]">
+                  <div className="flex items-center justify-between">
+                    <span className="font-medium text-[var(--rw-text)]">Add to topic collection</span>
+                    <button
+                      type="button"
+                      onClick={() => setTopicPickerDocId(null)}
+                      aria-label="Close topic picker"
+                      className="text-[var(--rw-text-muted)] hover:text-[var(--rw-text)] cursor-pointer"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {collections.map((c) => (
+                      <button
+                        key={c.id}
+                        type="button"
+                        onClick={() => {
+                          void addToCollection(c.id, res.document.id);
+                          setTopicPickerDocId(null);
+                        }}
+                        className="px-2 py-0.5 rounded-full border border-[var(--rw-border)] bg-[var(--rw-bg)] hover:bg-[var(--rw-surface-muted)] cursor-pointer truncate max-w-[160px]"
+                      >
+                        + {c.name}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               {expandedRelatedDocId === res.document.id && (
                 <div className="mt-2 pt-2 border-t border-[var(--rw-border)] space-y-1.5 text-[11px]">

@@ -1,0 +1,543 @@
+{
+  "minilm": {
+    "modelId": "Xenova/all-MiniLM-L6-v2",
+    "spec": {
+      "dimensions": 384,
+      "license": "Apache-2.0",
+      "approxDownloadMb": 22,
+      "maxTokens": 512
+    },
+    "corpusDocs": 121,
+    "totalChunks": 121,
+    "timings": {
+      "coldInitMs": 30.2,
+      "warmInitMs": 6.4,
+      "embedAllChunksMs": 5008.9,
+      "queryEmbedP50Ms": 19,
+      "queryEmbedP95Ms": 29.3,
+      "e2eSearchP50Ms": 21.8,
+      "e2eSearchP95Ms": 36.9
+    },
+    "jsHeapMb": 24.15,
+    "ir": {
+      "overall": {
+        "queries": 52,
+        "recallAt1": 76.9,
+        "recallAt3": 88.5,
+        "recallAt5": 88.5,
+        "mrr": 0.824,
+        "ndcgAt5": 0.793
+      },
+      "english": {
+        "queries": 32,
+        "recallAt1": 81.3,
+        "recallAt3": 90.6,
+        "recallAt5": 90.6,
+        "mrr": 0.859,
+        "ndcgAt5": 0.872
+      },
+      "hindiHinglish": {
+        "queries": 20,
+        "recallAt1": 70,
+        "recallAt3": 85,
+        "recallAt5": 85,
+        "mrr": 0.767,
+        "ndcgAt5": 0.666
+      },
+      "heldOut": {
+        "queries": 20,
+        "recallAt1": 75,
+        "recallAt3": 85,
+        "recallAt5": 85,
+        "mrr": 0.8,
+        "ndcgAt5": 0.784
+      },
+      "falsePositives": 0,
+      "zeroQueries": 4,
+      "zeroResultDetails": []
+    },
+    "misses": [
+      {
+        "id": "q10",
+        "query": "Kubernets CNI networkng",
+        "bucket": "english",
+        "expected": [
+          "doc_k8s_net"
+        ],
+        "top3": [
+          "hinglish_doc_k8s",
+          "doc_k8s_net",
+          "doc_k8s_ingress"
+        ]
+      },
+      {
+        "id": "q15",
+        "query": "recover unused disk space by compacting virtual hard drives",
+        "bucket": "english",
+        "expected": [
+          "edu_vhd_compact"
+        ],
+        "top3": [
+          "doc_vm_compact",
+          "ent_scifi_movie"
+        ]
+      },
+      {
+        "id": "q16",
+        "query": "entry-level software hiring for college graduates",
+        "bucket": "english",
+        "expected": [
+          "job_fresher_swe"
+        ],
+        "top3": [
+          "job_grad_swe",
+          "job_intern_50k",
+          "qa_hinglish_bengaluru_pg"
+        ]
+      },
+      {
+        "id": "q25",
+        "query": "quantized 8 bit vector dot product compression",
+        "bucket": "english",
+        "expected": [
+          "edu_quantization_int8"
+        ],
+        "top3": [
+          "edu_attention",
+          "edu_quantization_int8",
+          "edu_wasm_simd"
+        ]
+      },
+      {
+        "id": "q26",
+        "query": "PostgrSQL BTree GIN indxes",
+        "bucket": "english",
+        "expected": [
+          "doc_pg_index"
+        ],
+        "top3": [
+          "hi_doc_database_index",
+          "doc_pg_index",
+          "doc_pg_vacuum"
+        ]
+      },
+      {
+        "id": "q29",
+        "query": "offline model inference WebAssembly SIMD",
+        "bucket": "english",
+        "expected": [
+          "blog_wasm_simd"
+        ],
+        "top3": [
+          "edu_wasm_simd"
+        ]
+      },
+      {
+        "id": "q36",
+        "query": "saste room jo office ke paas ho",
+        "bucket": "hinglish",
+        "expected": [
+          "rent_office_commute_room",
+          "hi_doc_rental_bengaluru"
+        ],
+        "top3": [
+          "rent_pg_shared",
+          "qa_hinglish_bengaluru_pg",
+          "rent_delhi_hauz_khas"
+        ]
+      },
+      {
+        "id": "q38",
+        "query": "kal wali python documentation",
+        "bucket": "hinglish",
+        "expected": [
+          "doc_py_asyncio",
+          "hi_doc_python_hindi"
+        ],
+        "top3": [
+          "qa_python_distractor_snake",
+          "doc_py_asyncio"
+        ]
+      },
+      {
+        "id": "q39",
+        "query": "database indexing ka article",
+        "bucket": "hinglish",
+        "expected": [
+          "doc_pg_index",
+          "hi_doc_database_index"
+        ],
+        "top3": [
+          "edu_btree_page",
+          "doc_pg_index",
+          "hi_doc_database_index"
+        ]
+      },
+      {
+        "id": "q43",
+        "query": "45000 stipend wali software internship Pune",
+        "bucket": "mixed_translit",
+        "expected": [
+          "hi_doc_internship_priya"
+        ],
+        "top3": [
+          "job_intern_50k",
+          "job_intern_25k_distractor",
+          "hi_doc_internship_priya"
+        ]
+      },
+      {
+        "id": "q45",
+        "query": "बेंगलुरु को भारत की सिलिकॉन वैली क्यों कहा जाता है",
+        "bucket": "hindi",
+        "expected": [
+          "qa_bengaluru_tech",
+          "qa_hinglish_bengaluru_pg"
+        ],
+        "top3": [
+          "hi_doc_rental_bengaluru",
+          "hi_doc_manali_travel",
+          "qa_hi_cricket"
+        ]
+      },
+      {
+        "id": "q51",
+        "query": "अंतरिक्ष यान सूर्य मिशन ISRO",
+        "bucket": "hindi",
+        "expected": [
+          "news_isro_orbit"
+        ],
+        "top3": [
+          "hi_doc_internship_priya",
+          "hi_doc_python_hindi",
+          "hi_doc_rental_bengaluru"
+        ]
+      }
+    ],
+    "askAi": {
+      "fiveQuestions": [
+        {
+          "question": "Who created Python and why did he step down as its leader?",
+          "insufficientEvidence": false,
+          "citedTitles": [
+            "Python (programming language) — Encyclopedia"
+          ],
+          "answer": "Based on 1 matching page in your local browsing memory:\n\n- **Python (programming language) — Encyclopedia** (encyclopedia.example.org, Dec 18) [1]: He served as the Benevolent Dictator For Life (BDFL) until July 2018, when he stepped down as Python leader following protracted controversy and burnout over PEP 572 (the assignment expression walrus operator) governance discussions, transferring leadership to a five-member Steering Council."
+        },
+        {
+          "question": "What is the relationship between Albert Einstein and black holes?",
+          "insufficientEvidence": false,
+          "citedTitles": [
+            "Black hole — Astrophysics Reference"
+          ],
+          "answer": "Based on 1 matching page in your local browsing memory:\n\n- **Black hole — Astrophysics Reference** (encyclopedia.example.org, Dec 21) [1]: Although Einstein originally doubted in a 1939 paper that black holes could form from collapsing stars in nature, his general relativity equations directly laid the mathematical foundation for black hole physics, Hawking radiation, and gravitational wave detections by LIGO. Einstein and Relativity: In 1915, Albert Einstein developed the theory of general relativity, showing that gravity influences the path of light."
+        },
+        {
+          "question": "What makes Bengaluru an important technology hub in India?",
+          "insufficientEvidence": false,
+          "citedTitles": [
+            "Bengaluru — Technology Hub of India"
+          ],
+          "answer": "Based on 1 matching page in your local browsing memory:\n\n- **Bengaluru — Technology Hub of India** (encyclopedia.example.org, Dec 19) [1]: Bengaluru — Technology Hub of India Bengaluru (formerly Bangalore) is the capital city of Karnataka and is widely known as the Silicon Valley of India due to its concentration of software exporters, global R&D centers, s… Bengaluru (formerly Bangalore) is the capital city of Karnataka and is widely known as the Silicon Valley of India due to its concentration"
+        },
+        {
+          "question": "What is the difference between machine learning and traditional programming?",
+          "insufficientEvidence": false,
+          "citedTitles": [
+            "Machine Learning vs Traditional Rule-Based Programming"
+          ],
+          "answer": "Based on 1 matching page in your local browsing memory:\n\n- **Machine Learning vs Traditional Rule-Based Programming** (cs-notes.example.edu, Dec 22) [1]: Machine Learning vs Traditional Rule-Based Programming Machine learning (ML) is a subfield of artificial intelligence focused on algorithms that learn patterns from training data to make predictions or decisions without… Machine learning (ML) is a subfield of artificial intelligence focused on algorithms that learn patterns from training data to make predicti Key Difference from Traditional Programming: In traditional software programming, engineers write…"
+        },
+        {
+          "question": "What is CricArena and how does its IPL auction game work?",
+          "insufficientEvidence": false,
+          "citedTitles": [
+            "CricArena — Live Multiplayer IPL Auction Strategy Game"
+          ],
+          "answer": "Based on 1 matching page in your local browsing memory:\n\n- **CricArena — Live Multiplayer IPL Auction Strategy Game** (gaming.example.in, Dec 24) [1]: CricArena — Live Multiplayer IPL Auction Strategy Game CricArena is an online multiplayer fantasy cricket platform centered around a real-time mock IPL player auction simulator."
+        }
+      ],
+      "topicSwitchFollowUp": {
+        "question": "What is CricArena?",
+        "resolvedAsFollowUp": false,
+        "retrievalQuery": "What is CricArena?",
+        "citedTitles": [
+          "CricArena — Live Multiplayer IPL Auction Strategy Game"
+        ],
+        "answer": "Based on 1 matching page in your local browsing memory:\n\n- **CricArena — Live Multiplayer IPL Auction Strategy Game** (gaming.example.in, Dec 24) [1]: CricArena is an online multiplayer fantasy cricket platform centered around a real-time mock IPL player auction simulator."
+      },
+      "unknownInsufficientCheck": {
+        "question": "What is the internal project Zeus quantum compiler budget?",
+        "insufficientEvidence": true,
+        "citedTitles": [],
+        "answer": "Your saved browsing memories do not appear to contain strong enough evidence to answer this reliably. Try rephrasing with terms from the page or visiting a relevant source."
+      }
+    }
+  },
+  "e5": {
+    "modelId": "Xenova/multilingual-e5-small",
+    "spec": {
+      "dimensions": 384,
+      "license": "MIT",
+      "approxDownloadMb": 113,
+      "maxTokens": 512
+    },
+    "corpusDocs": 121,
+    "totalChunks": 121,
+    "timings": {
+      "coldInitMs": 15847.8,
+      "warmInitMs": 8.4,
+      "embedAllChunksMs": 10409.1,
+      "queryEmbedP50Ms": 33.6,
+      "queryEmbedP95Ms": 43.2,
+      "e2eSearchP50Ms": 37.9,
+      "e2eSearchP95Ms": 46.6
+    },
+    "jsHeapMb": 145.17,
+    "ir": {
+      "overall": {
+        "queries": 52,
+        "recallAt1": 82.7,
+        "recallAt3": 92.3,
+        "recallAt5": 92.3,
+        "mrr": 0.872,
+        "ndcgAt5": 0.834
+      },
+      "english": {
+        "queries": 32,
+        "recallAt1": 81.3,
+        "recallAt3": 87.5,
+        "recallAt5": 87.5,
+        "mrr": 0.844,
+        "ndcgAt5": 0.837
+      },
+      "hindiHinglish": {
+        "queries": 20,
+        "recallAt1": 85,
+        "recallAt3": 100,
+        "recallAt5": 100,
+        "mrr": 0.917,
+        "ndcgAt5": 0.829
+      },
+      "heldOut": {
+        "queries": 20,
+        "recallAt1": 85,
+        "recallAt3": 90,
+        "recallAt5": 90,
+        "mrr": 0.875,
+        "ndcgAt5": 0.82
+      },
+      "falsePositives": 2,
+      "zeroQueries": 4,
+      "zeroResultDetails": [
+        {
+          "id": "z02",
+          "query": "tokamak superconducting magnetic confinement fusion",
+          "hits": [
+            {
+              "id": "edu_bm25_rrf",
+              "score": 0.0328,
+              "keywordScore": 7.16,
+              "semanticScore": 0.811
+            }
+          ]
+        },
+        {
+          "id": "z04",
+          "query": "zxqvbnm11223344qwerty",
+          "hits": [
+            {
+              "id": "news_open_weights",
+              "score": 0.0268,
+              "keywordScore": 0,
+              "semanticScore": 0.82
+            },
+            {
+              "id": "rent_whitefield_3bhk",
+              "score": 0.0263,
+              "keywordScore": 0,
+              "semanticScore": 0.812
+            }
+          ]
+        }
+      ]
+    },
+    "misses": [
+      {
+        "id": "q10",
+        "query": "Kubernets CNI networkng",
+        "bucket": "english",
+        "expected": [
+          "doc_k8s_net"
+        ],
+        "top3": [
+          "hinglish_doc_k8s",
+          "doc_k8s_net",
+          "doc_k8s_ingress"
+        ]
+      },
+      {
+        "id": "q15",
+        "query": "recover unused disk space by compacting virtual hard drives",
+        "bucket": "english",
+        "expected": [
+          "edu_vhd_compact"
+        ],
+        "top3": [
+          "doc_vm_compact",
+          "doc_pg_vacuum",
+          "prod_ssd_nvme"
+        ]
+      },
+      {
+        "id": "q16",
+        "query": "entry-level software hiring for college graduates",
+        "bucket": "english",
+        "expected": [
+          "job_fresher_swe"
+        ],
+        "top3": [
+          "job_grad_swe",
+          "job_intern_50k",
+          "qa_hinglish_bengaluru_pg"
+        ]
+      },
+      {
+        "id": "q25",
+        "query": "quantized 8 bit vector dot product compression",
+        "bucket": "english",
+        "expected": [
+          "edu_quantization_int8"
+        ],
+        "top3": [
+          "edu_attention",
+          "edu_quantization_int8",
+          "news_open_weights"
+        ]
+      },
+      {
+        "id": "q29",
+        "query": "offline model inference WebAssembly SIMD",
+        "bucket": "english",
+        "expected": [
+          "blog_wasm_simd"
+        ],
+        "top3": [
+          "edu_wasm_simd",
+          "job_ml_engineer",
+          "news_browser_webgpu"
+        ]
+      },
+      {
+        "id": "q32",
+        "query": "ISRO sun observation satellite Aditya",
+        "bucket": "english",
+        "expected": [
+          "news_isro_orbit"
+        ],
+        "top3": [
+          "rent_chennai_adyar"
+        ]
+      },
+      {
+        "id": "q38",
+        "query": "kal wali python documentation",
+        "bucket": "hinglish",
+        "expected": [
+          "doc_py_asyncio",
+          "hi_doc_python_hindi"
+        ],
+        "top3": [
+          "qa_python_distractor_snake",
+          "doc_py_asyncio"
+        ]
+      },
+      {
+        "id": "q39",
+        "query": "database indexing ka article",
+        "bucket": "hinglish",
+        "expected": [
+          "doc_pg_index",
+          "hi_doc_database_index"
+        ],
+        "top3": [
+          "edu_btree_page",
+          "hinglish_doc_k8s",
+          "hi_doc_database_index"
+        ]
+      },
+      {
+        "id": "q43",
+        "query": "45000 stipend wali software internship Pune",
+        "bucket": "mixed_translit",
+        "expected": [
+          "hi_doc_internship_priya"
+        ],
+        "top3": [
+          "job_intern_50k",
+          "hi_doc_internship_priya",
+          "job_intern_25k_distractor"
+        ]
+      }
+    ],
+    "askAi": {
+      "fiveQuestions": [
+        {
+          "question": "Who created Python and why did he step down as its leader?",
+          "insufficientEvidence": false,
+          "citedTitles": [
+            "Python (programming language) — Encyclopedia"
+          ],
+          "answer": "Based on 1 matching page in your local browsing memory:\n\n- **Python (programming language) — Encyclopedia** (encyclopedia.example.org, Dec 18) [1]: He served as the Benevolent Dictator For Life (BDFL) until July 2018, when he stepped down as Python leader following protracted controversy and burnout over PEP 572 (the assignment expression walrus operator) governance discussions, transferring leadership to a five-member Steering Council."
+        },
+        {
+          "question": "What is the relationship between Albert Einstein and black holes?",
+          "insufficientEvidence": false,
+          "citedTitles": [
+            "Black hole — Astrophysics Reference"
+          ],
+          "answer": "Based on 1 matching page in your local browsing memory:\n\n- **Black hole — Astrophysics Reference** (encyclopedia.example.org, Dec 21) [1]: Although Einstein originally doubted in a 1939 paper that black holes could form from collapsing stars in nature, his general relativity equations directly laid the mathematical foundation for black hole physics, Hawking radiation, and gravitational wave detections by LIGO. Einstein and Relativity: In 1915, Albert Einstein developed the theory of general relativity, showing that gravity influences the path of light."
+        },
+        {
+          "question": "What makes Bengaluru an important technology hub in India?",
+          "insufficientEvidence": false,
+          "citedTitles": [
+            "Bengaluru — Technology Hub of India"
+          ],
+          "answer": "Based on 1 matching page in your local browsing memory:\n\n- **Bengaluru — Technology Hub of India** (encyclopedia.example.org, Dec 19) [1]: Bengaluru — Technology Hub of India Bengaluru (formerly Bangalore) is the capital city of Karnataka and is widely known as the Silicon Valley of India due to its concentration of software exporters, global R&D centers, s… Bengaluru (formerly Bangalore) is the capital city of Karnataka and is widely known as the Silicon Valley of India due to its concentration"
+        },
+        {
+          "question": "What is the difference between machine learning and traditional programming?",
+          "insufficientEvidence": false,
+          "citedTitles": [
+            "Machine Learning vs Traditional Rule-Based Programming"
+          ],
+          "answer": "Based on 1 matching page in your local browsing memory:\n\n- **Machine Learning vs Traditional Rule-Based Programming** (cs-notes.example.edu, Dec 22) [1]: Machine Learning vs Traditional Rule-Based Programming Machine learning (ML) is a subfield of artificial intelligence focused on algorithms that learn patterns from training data to make predictions or decisions without… Machine learning (ML) is a subfield of artificial intelligence focused on algorithms that learn patterns from training data to make predicti Key Difference from Traditional Programming: In traditional software programming, engineers write…"
+        },
+        {
+          "question": "What is CricArena and how does its IPL auction game work?",
+          "insufficientEvidence": false,
+          "citedTitles": [
+            "CricArena — Live Multiplayer IPL Auction Strategy Game"
+          ],
+          "answer": "Based on 1 matching page in your local browsing memory:\n\n- **CricArena — Live Multiplayer IPL Auction Strategy Game** (gaming.example.in, Dec 24) [1]: CricArena — Live Multiplayer IPL Auction Strategy Game CricArena is an online multiplayer fantasy cricket platform centered around a real-time mock IPL player auction simulator."
+        }
+      ],
+      "topicSwitchFollowUp": {
+        "question": "What is CricArena?",
+        "resolvedAsFollowUp": false,
+        "retrievalQuery": "What is CricArena?",
+        "citedTitles": [
+          "CricArena — Live Multiplayer IPL Auction Strategy Game"
+        ],
+        "answer": "Based on 1 matching page in your local browsing memory:\n\n- **CricArena — Live Multiplayer IPL Auction Strategy Game** (gaming.example.in, Dec 24) [1]: CricArena is an online multiplayer fantasy cricket platform centered around a real-time mock IPL player auction simulator."
+      },
+      "unknownInsufficientCheck": {
+        "question": "What is the internal project Zeus quantum compiler budget?",
+        "insufficientEvidence": true,
+        "citedTitles": [],
+        "answer": "I couldn't find any saved pages in your Rewind memory matching that question. Try broadening your terms, checking your filters, or visiting the relevant page while recording is enabled."
+      }
+    }
+  }
+}

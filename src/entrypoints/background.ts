@@ -83,6 +83,11 @@ export default defineBackground(() => {
     keywordCache.invalidate();
   }
 
+  function invalidateDocumentSearchCaches(documentId: string): void {
+    vectorCache.removeDocument(documentId);
+    keywordCache.invalidateDocument(documentId);
+  }
+
   function broadcastVaultStatus(): void {
     chrome.runtime
       .sendMessage({
@@ -239,12 +244,38 @@ export default defineBackground(() => {
   const queue = new DurableIndexingQueue(
     db,
     repo,
-    async (_documentId, chunks) => {
+    async (documentId, chunks, ctx) => {
       const settings = await repo.getSettings();
-      const texts = chunks.map((c) => c.text);
-      const result = await embedTextsViaOffscreen(texts, settings.embeddingModel);
-      invalidateSearchCaches();
-      return result;
+      const allVectors: Float32Array[] = [];
+      let resolvedModel = settings.embeddingModel;
+      const savedPairs: Array<{ chunkId: string; vector: Float32Array }> = [];
+
+      for (let offset = 0; offset < chunks.length; offset += MAX_IPC_EMBED_BATCH) {
+        await ctx?.touchLock();
+        const sliceChunks = chunks.slice(offset, offset + MAX_IPC_EMBED_BATCH);
+        const batchRes = await embedTextsViaOffscreen(
+          sliceChunks.map((c) => c.text),
+          settings.embeddingModel,
+          'passage',
+        );
+        resolvedModel = batchRes.model || resolvedModel;
+        const pairs = sliceChunks.map((chunk, idx) => ({
+          chunkId: chunk.id,
+          vector: batchRes.vectors[idx]!,
+        }));
+        for (const v of batchRes.vectors) allVectors.push(v);
+        for (const p of pairs) savedPairs.push(p);
+        await ctx?.saveBatch(resolvedModel, pairs);
+      }
+
+      const doc = await db.documents.get(documentId);
+      if (doc && savedPairs.length >= doc.chunkCount) {
+        vectorCache.upsertDocumentVectors(documentId, resolvedModel, savedPairs);
+      } else {
+        vectorCache.removeDocument(documentId);
+      }
+      keywordCache.invalidateDocument(documentId);
+      return { model: resolvedModel, vectors: allVectors };
     },
     { concurrency: 1, staleLockMs: 45_000, baseBackoffMs: 2_500 },
   );
@@ -863,7 +894,7 @@ export default defineBackground(() => {
               referrerDomain: req.payload.referrerDomain,
             });
 
-            invalidateSearchCaches();
+            invalidateDocumentSearchCaches(upsertResult.documentId);
             // Trigger background embedding asynchronously without blocking content script response
             void drainEmbeddingQueue();
             sendResponse({ ok: true, data: { skipped: false, ...upsertResult } } satisfies RuntimeResponse);
@@ -907,7 +938,7 @@ export default defineBackground(() => {
               isTruncated: p.isTruncated,
               originalCharCount: p.originalCharCount,
             });
-            invalidateSearchCaches();
+            invalidateDocumentSearchCaches(upsertResult.documentId);
             void drainEmbeddingQueue();
             sendResponse({ ok: true, data: upsertResult } satisfies RuntimeResponse);
             return;
@@ -957,7 +988,7 @@ export default defineBackground(() => {
 
           case 'DELETE_DOCUMENT': {
             const deleted = await repo.deleteDocumentCascade(req.documentId);
-            if (deleted) invalidateSearchCaches();
+            if (deleted) invalidateDocumentSearchCaches(req.documentId);
             sendResponse({ ok: true, data: { deleted } } satisfies RuntimeResponse);
             return;
           }

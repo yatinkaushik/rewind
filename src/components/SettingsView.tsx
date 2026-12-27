@@ -796,7 +796,8 @@ export const SettingsView: React.FC = () => {
           <div className="flex items-start justify-between gap-2 min-w-0">
             <span className="text-[var(--rw-text-muted)] shrink-0">Embedding model</span>
             <span className="font-medium text-right break-all">
-              {modelStatus?.modelId ?? settings.embeddingModel}
+              {indexingDiagnostics?.modelVersion ?? modelStatus?.modelId ?? settings.embeddingModel}
+              {indexingDiagnostics?.vectorDimensions ? ` · ${indexingDiagnostics.vectorDimensions}-d INT8` : ''}
             </span>
           </div>
           <div className="flex items-center justify-between gap-2">
@@ -814,7 +815,10 @@ export const SettingsView: React.FC = () => {
                 <span className="text-[var(--rw-text-muted)]">Saved pages / chunks</span>
                 <span className="text-right">
                   {storageStats.documentCount} pages · {storageStats.chunkCount} chunks (
-                  {storageStats.embeddingCount} embedded)
+                  {indexingDiagnostics && !indexingDiagnostics.vaultLocked
+                    ? indexingDiagnostics.embeddedChunks
+                    : storageStats.embeddingCount}{' '}
+                  embedded)
                 </span>
               </div>
               <div className="flex items-center justify-between gap-2">
@@ -844,12 +848,7 @@ export const SettingsView: React.FC = () => {
                 <span>Pending: {indexingDiagnostics.pendingChunks}</span>
                 <span>Processing: {indexingDiagnostics.processingChunks}</span>
                 <span>Failed: {indexingDiagnostics.failedChunks}</span>
-                <span>
-                  Skipped:{' '}
-                  {indexingDiagnostics.skippedChunks +
-                    (indexingDiagnostics.skippedReasons.history_metadata_only_docs ?? 0) +
-                    (indexingDiagnostics.skippedReasons.scanned_or_empty_pdf_docs ?? 0)}
-                </span>
+                <span>Skipped chunks: {indexingDiagnostics.skippedChunks}</span>
               </div>
               {Object.keys(indexingDiagnostics.skippedReasons).length > 0 && (
                 <p className="text-[10px] text-[var(--rw-text-muted)]">

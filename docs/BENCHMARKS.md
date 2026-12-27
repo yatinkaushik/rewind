@@ -116,5 +116,28 @@ Measured on 22 brand-new held-out queries (English, Hindi Devanagari, Hinglish, 
 | `multilingual-e5-small` | `0.72` (initial) | 68.2% | 86.4% | 0.778 | 0.793 | **100.0%** (`4/4` @ `0.77–0.805`) | `1` (collapsed) |
 | **`multilingual-e5-small`** | **`0.81` (calibrated)** | **81.8%** | **90.9%** | **0.856** | **0.866** | **0.0%** (`0/4`) | `1` (collapsed) |
 
-*Verification:* Re-running `benchmarks/run-multilingual-eval.mjs` with `minSemanticScore: 0.81` confirmed **0.0% regression** on the 34-query multilingual benchmark (`100.0%` Recall@5, `0.907` MRR, `0.900` nDCG@5) and offline E5 execution (`4,649 ms` cached init + inference).
+*Verification:* Re-running `benchmarks/run-multilingual-eval.mjs` post-v0.7.2 tokenizer & RRF updates with `minSemanticScore: 0.81` confirmed **`100.0%` Recall@5 (`0.936` MRR, `0.909` nDCG@5, `0` top-5 misses)** across all 34 multilingual queries and **`100.0%` Recall@5 (`0.950` MRR)** on the 10-query multilingual held-out subset, plus `2,753–4,979 ms` offline cached E5 execution.
+
+## 10. v0.7.2-rc.1 QA 121-Doc / 56-Query Corpus & 25k Performance Profile (`benchmarks/run-qa-ai-eval.mjs`, `benchmarks/qa-perf-profile.mjs`)
+Measured in isolated Chromium (`HeadlessChrome/159.0.0.0`) after v0.7.2 incremental cache overlays (`VectorIndexCache` + `KeywordPostingCache`), Unicode Devanagari tokenization, Ask AI passage scoring, and bibliography/single-token noise pruning:
+
+### Model Retrieval & Zero-Result Trap Comparison (121 Docs · 52 Retrieval + 4 Zero-Result Traps)
+| Model (Chromium WASM) | Overall (R@1 / R@5 / MRR) | English (32q) | Hindi/Hinglish (20q) | Held-Out (20q) | Zero-Result FP | Query / E2E P50 | Peak JS Heap |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **`all-MiniLM-L6-v2`** (~22 MB, Apache-2.0) | `76.9%` / `88.5%` / `0.824` | `81.3%` / `90.6%` | `70.0%` / `85.0%` | `75.0%` / `85.0%` | **`0/4` (`0%`)** | `19.0` / `21.8 ms` | `24.15 MB` |
+| **`multilingual-e5-small`** (~113 MB, MIT) | **`82.7%` / `92.3%` / `0.872`** | `81.3%` / `87.5%` | **`85.0%` / `100.0%` (`0.917` MRR)** | **`85.0%` / `90.0%`** | `2/4` (`50%`) | `33.6` / `37.9 ms` | `145.17 MB` |
+
+- **Ask AI Regression Grounding (7/7 Passed on Both Models):** Answered all 5 factual & multi-part questions cleanly with grounded citations (dropping snake/jacket distractors), set `resolvedAsFollowUp: false` on a topic-switch to `"What is CricArena?"` after `"Who created Python..."`, and returned `insufficientEvidence: true` with `0` citations for an unknown `"Project Zeus"` query.
+
+### Multi-Chunk Chromium Latency & Resource Profile (2 Chunks / Doc Synthetic Scale)
+| Docs (Vectors) | Cold Search | Capture Invalidation | Warm P50 / P95 | Ask AI | Vector Cache | IDB Storage | JS Heap |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **100** (`200`) | 26.5 ms | 12.0 ms | **5.7 / 9.9 ms** | 22.1 ms | 0.09 MB | 24.99 MB | 40.14 MB |
+| **1,000** (`2,000`) | 98.7 ms | 93.6 ms | **16.6 / 26.7 ms** | 10.8 ms | 0.92 MB | 26.45 MB | 24.26 MB |
+| **5,000** (`10,000`) | 444.1 ms | 366.0 ms | **36.3 / 50.8 ms** | 33.0 ms | 4.62 MB | 39.12 MB | 44.42 MB |
+| **10,000** (`20,000`) | 893.0 ms | 805.9 ms | **58.9 / 80.7 ms** | 43.6 ms | 9.23 MB | 52.92 MB | 63.43 MB |
+| **25,000** (`50,000`) | 2,290.5 ms | 1,875.7 ms | **150.2 / 169.8 ms** | 115.0 ms | 23.08 MB | 82.18 MB | 84.74 MB |
+
+*Spike investigation:* Uncached sidepanel loads measure `427 ms` UI shell, `5,079 ms` cold MiniLM WASM warmup, and `2,854 ms` cached offscreen restart warmup. Adding per-document incremental `VectorIndexCache` and `KeywordPostingCache` updates eliminates full-matrix reloads after captures/deletes (`~0.8–1.9 s` savings at 10k–25k docs), while priority query preemption keeps query embedding ahead of active indexing batches.
+
 

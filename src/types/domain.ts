@@ -311,6 +311,8 @@ export interface StorageStats {
 
 export interface IndexingDiagnostics {
   modelId: string;
+  modelVersion?: string;
+  vectorDimensions?: number;
   totalDocuments: number;
   totalChunks: number;
   eligibleChunks: number;

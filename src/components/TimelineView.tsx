@@ -149,14 +149,14 @@ export const TimelineView: React.FC = () => {
         </div>
 
         {viewMode === 'visits' ? (
-          <div className="flex gap-2 text-xs">
+          <div className="flex gap-1.5 text-xs min-w-0">
             <input
               type="text"
               value={domainFilter}
               onChange={(e) => setDomainFilter(e.target.value)}
               placeholder="Filter by domain…"
               aria-label="Timeline domain filter"
-              className="flex-1 px-2.5 py-1.5 rounded border border-[var(--rw-border)] bg-[var(--rw-bg)] text-[var(--rw-text)]"
+              className="flex-1 min-w-0 px-2.5 py-1.5 rounded border border-[var(--rw-border)] bg-[var(--rw-bg)] text-[var(--rw-text)]"
             />
             <select
               aria-label="Timeline category filter"

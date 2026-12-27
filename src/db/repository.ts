@@ -1,3 +1,4 @@
+import { getEmbeddingModelSpec } from '@/ai/constants';
 import { chunkDocumentText, chunkPdfPages } from '@/capture/chunker';
 import { computeTextDiff, type TextVersionDiff } from '@/capture/version-diff';
 import { computeContentHash, computeDocumentId } from '@/capture/hash';
@@ -728,6 +729,64 @@ export class RewindRepository {
     );
   }
 
+  /**
+   * Incrementally upserts a batch of chunk embeddings for a document (used as durable
+   * checkpointing on large 500–1000+ chunk jobs so crashes preserve prior batches).
+   */
+  async upsertChunkEmbeddingBatch(
+    documentId: string,
+    model: string,
+    embeddings: Array<{ chunkId: string; vector: Float32Array }>,
+  ): Promise<void> {
+    if (embeddings.length === 0) return;
+    await this.vault.ensureSynced();
+    this.vault.assertReadable();
+    const now = Date.now();
+    const doc = await this.db.documents.get(documentId);
+    if (!doc) return;
+
+    const rawRecords: EmbeddingRecord[] = embeddings.map((e) => {
+      const { qVec, scale } = quantizeFloat32ToInt8(e.vector);
+      const qCopy = new Int8Array(qVec);
+      return {
+        chunkId: e.chunkId,
+        documentId,
+        model,
+        dimensions: qCopy.length,
+        vectorFormat: 'int8_q1',
+        qScale: scale,
+        vector: qCopy.buffer,
+        createdAt: now,
+      };
+    });
+    const storedRecords = await Promise.all(rawRecords.map((r) => this.vault.encodeEmbedding(r)));
+
+    await this.db.transaction(
+      'rw',
+      [this.db.embeddings, this.db.documents, this.db.schemaMeta],
+      async () => {
+        const latestDoc = await this.db.documents.get(documentId);
+        if (!latestDoc) return;
+
+        await this.db.embeddings.bulkPut(storedRecords);
+        const totalForDoc = await this.db.embeddings.where('documentId').equals(documentId).count();
+        const cappedCount = Math.min(Math.max(1, latestDoc.chunkCount), totalForDoc);
+        await this.db.documents.update(documentId, {
+          embeddedChunkCount: cappedCount,
+          indexingStatus:
+            cappedCount >= latestDoc.chunkCount && latestDoc.chunkCount > 0
+              ? 'fully_indexed'
+              : 'keyword_indexed',
+        });
+        await this.db.schemaMeta.put({
+          key: 'last_indexing_success_at',
+          value: String(now),
+          updatedAt: now,
+        });
+      },
+    );
+  }
+
   async migrateEmbeddingModel(targetModelId: string): Promise<{
     previousModelId: string;
     requeuedDocuments: number;
@@ -970,6 +1029,9 @@ export class RewindRepository {
   async getIndexingDiagnostics(isQueueRunning = false): Promise<IndexingDiagnostics> {
     await this.vault.ensureSynced();
     const settings = await this.getSettings();
+    const modelSpec = getEmbeddingModelSpec(settings.embeddingModel);
+    const modelVersion = `${modelSpec.id}@q8 (${modelSpec.license})`;
+    const vectorDimensions = modelSpec.dimensions;
     const [totalDocuments, totalChunks, rawJobs, lastSuccessMeta] = await Promise.all([
       this.db.documents.count(),
       this.db.chunks.count(),
@@ -995,19 +1057,27 @@ export class RewindRepository {
 
     if (this.vault.isLockedOrMigrating()) {
       const embeddedRawCount = await this.db.embeddings.count();
+      const embeddedClamped = Math.min(totalChunks, embeddedRawCount);
+      const missingClamped = Math.max(0, totalChunks - embeddedClamped);
+      const processingChunks = processingJobs > 0 ? missingClamped : 0;
+      const pendingChunks = processingJobs === 0 && pendingJobs > 0 ? missingClamped : 0;
+      const failedChunks =
+        processingJobs === 0 && pendingJobs === 0 && failedJobs > 0 ? missingClamped : 0;
+      const fallbackPending =
+        processingJobs === 0 && pendingJobs === 0 && failedJobs === 0 ? missingClamped : 0;
       const progressPct =
-        totalChunks > 0
-          ? Math.min(100, Math.round((embeddedRawCount / totalChunks) * 100))
-          : 100;
+        totalChunks > 0 ? Math.min(100, Math.round((embeddedClamped / totalChunks) * 100)) : 100;
       return {
         modelId: settings.embeddingModel,
+        modelVersion,
+        vectorDimensions,
         totalDocuments,
         totalChunks,
         eligibleChunks: totalChunks,
-        embeddedChunks: Math.min(totalChunks, embeddedRawCount),
-        pendingChunks: pendingJobs > 0 ? Math.max(0, totalChunks - embeddedRawCount) : 0,
-        processingChunks: 0,
-        failedChunks: failedJobs > 0 ? Math.max(0, totalChunks - embeddedRawCount) : 0,
+        embeddedChunks: embeddedClamped,
+        pendingChunks: pendingChunks + fallbackPending,
+        processingChunks,
+        failedChunks,
         skippedChunks: 0,
         skippedReasons: {},
         pendingJobs,
@@ -1027,16 +1097,24 @@ export class RewindRepository {
       this.db.chunks.toArray(),
       this.db.embeddings.toArray(),
     ]);
-    const docs = await this.vault.decodeDocuments(rawDocs);
-    const embeddings = await Promise.all(rawEmbeddings.map((e) => this.vault.decodeEmbedding(e)));
+    const [docs, chunks, embeddings] = await Promise.all([
+      this.vault.decodeDocuments(rawDocs),
+      Promise.all(rawChunks.map((c) => this.vault.decodeChunk(c))),
+      Promise.all(rawEmbeddings.map((e) => this.vault.decodeEmbedding(e))),
+    ]);
 
     const docById = new Map(docs.map((d) => [d.id, d]));
     const chunksByDoc = new Map<string, Set<string>>();
     let orphanChunks = 0;
+    let emptyChunks = 0;
 
-    for (const chunk of rawChunks) {
+    for (const chunk of chunks) {
       if (!docById.has(chunk.documentId)) {
         orphanChunks++;
+        continue;
+      }
+      if (chunk.text.trim().length === 0) {
+        emptyChunks++;
         continue;
       }
       let set = chunksByDoc.get(chunk.documentId);
@@ -1086,9 +1164,10 @@ export class RewindRepository {
     for (const [docId, chunkIds] of chunksByDoc.entries()) {
       const totalForDoc = chunkIds.size;
       const embeddedForDoc = embeddedByDoc.get(docId)?.size ?? 0;
+      const clampedEmbedded = Math.min(totalForDoc, embeddedForDoc);
       eligibleChunks += totalForDoc;
-      embeddedChunks += Math.min(totalForDoc, embeddedForDoc);
-      const missing = Math.max(0, totalForDoc - embeddedForDoc);
+      embeddedChunks += clampedEmbedded;
+      const missing = Math.max(0, totalForDoc - clampedEmbedded);
       if (missing > 0) {
         const jobState = jobStateByDoc.get(docId);
         if (jobState?.hasProcessing) {
@@ -1118,7 +1197,9 @@ export class RewindRepository {
     if (scannedEmptyPdfDocs > 0) skippedReasons.scanned_or_empty_pdf_docs = scannedEmptyPdfDocs;
     if (truncatedDocs > 0) skippedReasons.truncated_large_docs = truncatedDocs;
     if (orphanChunks > 0) skippedReasons.orphan_chunks = orphanChunks;
+    if (emptyChunks > 0) skippedReasons.empty_chunks = emptyChunks;
 
+    const skippedChunks = orphanChunks + emptyChunks;
     const progressPct =
       eligibleChunks > 0
         ? Math.min(100, Math.round((embeddedChunks / eligibleChunks) * 100))
@@ -1126,6 +1207,8 @@ export class RewindRepository {
 
     return {
       modelId: settings.embeddingModel,
+      modelVersion,
+      vectorDimensions,
       totalDocuments,
       totalChunks,
       eligibleChunks,
@@ -1133,7 +1216,7 @@ export class RewindRepository {
       pendingChunks,
       processingChunks,
       failedChunks,
-      skippedChunks: orphanChunks,
+      skippedChunks,
       skippedReasons,
       pendingJobs,
       processingJobs,

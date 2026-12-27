@@ -1,30 +1,26 @@
-# Rewind Session Handoff (`v0.7.1-rc.1`)
+# Rewind Session Handoff (`v0.7.2-rc.1`)
 
-**Version:** `v0.7.1-rc.1` (manifest/package version `0.7.1`; `v0.7.0-rc.1` and `v0.7.0` tags preserved cleanly)
+**Version:** `v0.7.2-rc.1` (manifest/package version `0.7.2`; prior tags `v0.5.0`, `v0.6.0`, `v0.7.0`, `v0.7.0-rc.1`, `v0.7.1-rc.1` preserved untouched)
 **Branch:** `main`
-**Dexie Schema:** `v6` (no destructive migration; backward-compatible with `v0.7.0` IndexedDB data)
+**Dexie Schema:** `v6` (no destructive migration; backward-compatible with `v0.7.0` / `v0.7.1` IndexedDB data)
 
-## Real-World Beta Bug Fix Status (`v0.7.1-rc.1`)
-- `[verified]` **RW-001 — Semantic Indexing Stalls & Recovery:**
-  - *Root Causes:* (1) `embedTextsViaOffscreen` (`src/entrypoints/background.ts`) sent all document chunks in one `OFFSCREEN_EMBED_TEXTS` message, exceeding `validateRuntimeRequest`'s `64`-text limit (`src/types/messages.ts`) on large pages (e.g. `93`-chunk Wikipedia pages) and failing jobs silently after 4 retries; (2) `queue.processAvailableJobs()` never retried `'failed'` jobs or backfilled unembedded chunks missing active job rows; (3) no indexing diagnostics or manual repair UI existed.
-  - *Fixes:* Batched `embedTextsViaOffscreen` in `<= 16`-chunk IPC slices; added `drainEmbeddingQueue()`, `enqueueMissingEmbeddings()`, privacy-sanitized `getIndexingDiagnostics()` (`sanitizeDiagnosticError` strips URLs/hosts/quotes), auto-recovery on startup/warmup, and non-destructive **Repair Semantic Index** button (`REPAIR_SEMANTIC_INDEX`) in Settings & Search.
-- `[verified]` **RW-003 — Private AI Conversation Capture & Domain Cleanup:**
-  - *Fixes:* Added default exclusions for major private AI chat services (`chatgpt.com`, `chat.openai.com`, `claude.ai`, `gemini.google.com`, `bard.google.com`, `copilot.microsoft.com`, `perplexity.ai`, `poe.com`, `chat.deepseek.com`, `chat.mistral.ai`, `grok.com`, `character.ai`, `pi.ai`, `aistudio.google.com`, `notebooklm.google.com`, `console.anthropic.com`) + shared-host chat paths (`platform.openai.com/playground`, `github.com/copilot`, `huggingface.co/chat`, `bing.com/chat`, `x.com/i/grok`) while keeping public docs (`platform.openai.com/docs`, `docs.perplexity.ai`, `docs.anthropic.com`) capturable; added explicit user-confirmed cascading deletion (`countDomainDocuments`, `deleteDomainCascade`).
-- `[verified]` **RW-004 — Synchronized Model & Indexing Status:**
-  - *Fixes:* Added `OFFSCREEN_GET_STATUS` (`src/entrypoints/offscreen/main.ts`), cached `init()` status emission (`src/ai/embeddings.ts`), SW `syncModelStatusFromOffscreen()` + `broadcastModelStatus()` + `INDEXING_STATUS_BROADCAST`, and unified status strip in `SearchView` / `SettingsView` distinguishing readiness, backend (`WASM`), and chunk coverage.
-- `[verified]` **RW-005 — Raw HTML Entity Cleanup:**
-  - *Fixes:* Added `normalizeHtmlEntitiesToPlainText()` (`src/capture/text-normalizer.ts`) applied to `JobPosting` JSON-LD / meta descriptions & titles (`src/capture/extractor.ts`) and rendered snippets (`src/search/rrf.ts`), decoding double-encoded markup into clean text without HTML evaluation.
-- `[verified]` **RW-006 — Side Panel Layout Clipping (`320–520 px`):**
-  - *Fixes:* Responsive adaptive 5-tab nav (`flex-col` < `420px`, `flex-row` >= `420px`), `min-w-0` / `flex-wrap` headers & toolbars in `App.tsx`, `SearchView.tsx`, `AskAiView.tsx`, and `SettingsView.tsx`. Verified `scrollOverflow: 0` & `navClipped: false` across `320, 360, 400, 480, 520 px` in Playwright Chromium, Microsoft Edge `Edg/159`, and Brave `159`.
-- `[verified]` **RW-002 — Search Ranking Calibration & Mixed-Domain Evaluation:**
-  - *Root Causes:* Secondary metadata boosts (`recency` + `visit` + `category` = `~0.0064`) dwarfed RRF rank steps (`1/61 - 1/62 = 0.00026`), `kwScale` gave `~74%` weight to 1/4 generic term matches, and `semRrf` ignored cosine magnitude.
-  - *Fixes:* Rebalanced metadata boosts to tie-breakers (`<= 0.0012`), added non-linear `kwScale` (`0.2 + 0.8 * coverage^1.4`), continuous `semConfSignal`, core-title coverage boost, and non-topical filler stopwords (`src/search/tokenizer.ts`, `src/search/rrf.ts`). Measured `100.0%` R@1 / `100.0%` R@3 / `100.0%` R@5 / `1.000` MRR on the 28-doc / 24-query real-ONNX mixed benchmark (`50.0%` R@1 at 25% stalled embedding coverage) and raised MiniLM held-out R@1 from `68.2% -> 72.7%` (`0.0%` FP rate).
+## QA Investigation, Bug Fixes & Verification Summary (`v0.7.2-rc.1`)
+- `[verified]` **Incremental Vector/BM25 Caching & Query Preemption (`src/search/vector.ts`, `src/search/bm25.ts`, `src/ai/embeddings.ts`, `src/entrypoints/background.ts`):** Added per-document vector matrix & keyword cache overlays (`upsertDocumentVectors`, `removeDocument`, `invalidateDocument`) plus query-lane preemption over queued passage batches, eliminating full-cache reload spikes (`~0.8–1.9 s` at 10k–25k docs) on captures/deletions.
+- `[verified]` **Checkpointed Large-Doc Indexing & Invariant Enforcement (`src/db/queue.ts`, `src/db/repository.ts`, `tests/integration/embedding-deep.test.ts`):** Added stale-lock heartbeat (`touchLock`), incremental 16-chunk `saveBatch()` persistence, crash resume filtering already-embedded chunks, and decoded unlocked Vault chunk invariant checks (`1..1,000` chunk integration suite + live Playwright `500`-chunk real ONNX offscreen-termination recovery verified).
+- `[verified]` **Search Precision & Unicode/Devanagari Support (`src/search/tokenizer.ts`, `src/capture/extractor.ts`, `src/search/rrf.ts`):** Added Unicode `\p{L}\p{N}\p{M}` tokenization with Devanagari stopwords, stripped Wikipedia/doc bibliography/reference containers, and filtered single-token coincidental lexical hits without semantic/phrase support (`0/4` zero-result false positives on `MiniLM`; `100.0%` R@5 on multilingual Hindi/Hinglish benchmarks with `E5-Small`).
+- `[verified]` **Ask AI Grounding & Topic-Switch Protection (`src/ai/extractive-qa.ts`, `src/ai/conversation-context.ts`, `tests/unit/qa-search-and-ask.test.ts`):** Implemented IDF-weighted passage scoring, multi-sentence synthesis, distractor filtering, `insufficientEvidence` threshold gating, and short-query topic-switch detection (**7/7** verified Ask AI cases cleanly passing on both MiniLM and E5-Small).
+- `[verified]` **UI & Layout Refinements (`src/components/SearchView.tsx`, `CollectionsView.tsx`, `TimelineView.tsx`, `SettingsView.tsx`):** Replaced persistent collection dropdowns on search cards with collapsible `FolderPlus` inline topic pickers and aligned Settings coverage metrics cleanly. Verified `0` horizontal overflow and `0` nav clipping across `320, 360, 400, 480, 520 px` in Light + Dark modes (Playwright screenshots inspected cleanly).
+- `[verified]` **Comprehensive Browser Privacy, Vault, PDF & Cross-Browser E2E (`tests/e2e/qa-comprehensive.spec.ts`, `benchmarks/cross-browser-verify.mjs`):** Verified multi-table IndexedDB `0`-leakage across ChatGPT, Claude, Gemini, Copilot, Perplexity, banking, checkout, and URL query tokens; synthetic PDF `#page=2` citation + malformed PDF error; `rw` omnibox listener; 256-bit Recovery Key reset + `.rwvault` export/merge restore; and Microsoft Edge `Edg/159` + Brave `159` compatibility.
 
-## Final `v0.7.1-rc.1` Verification Gates (Observed 2026-12-24)
+## Final `v0.7.2-rc.1` Verification Gates (Observed 2026-12-27)
 - `pnpm typecheck`: `0` errors
-- `pnpm test`: `20/20` files, `84/84` tests passed (`7.79 s`)
-- `pnpm build`: `.output/chrome-mv3/` (`30.13 MB`, `background.js` `276.33 kB`)
-- `pnpm test:e2e`: `4/4` Playwright Chromium specs passed (`2.8 m`, including `beta-fixes.spec.ts` `89`-chunk real ONNX repair + offline MiniLM `0` external requests)
+- `pnpm test`: `22/22` files, `92/92` tests passed (`12.82 s`)
+- `pnpm build`: `.output/chrome-mv3/` (`30.14 MB`, `background.js` `283.59 kB`)
+- `pnpm test:e2e`: `7/7` Playwright Chromium specs passed (`2.8 m`, including `qa-comprehensive.spec.ts`, `beta-fixes.spec.ts`, `extension.spec.ts`, `real-inference.spec.ts`)
 - Cross-Browser (`benchmarks/cross-browser-verify.mjs`): Edge `Edg/159` & Brave `159` passed all 5 API checks, `320–520 px` `0` overflow/clipping, and Onboarding + Vault lock/unlock; Google Chrome branded binary blocks `--load-extension` automation (`manual check required`)
 - `pnpm audit --prod`: `No known vulnerabilities found`
-- `pnpm zip`: `.output/rewind-extension-0.7.1-chrome.zip` (`7,597,780` bytes / `7.60 MB`), SHA-256 `3E57E962B7121B3E4DAFEE8BBD6BC2F27C95757B991B53E01FB34909C182FBE7`
+- `pnpm zip`: `.output/rewind-extension-0.7.2-chrome.zip` (`7,600,678` bytes / `7.60 MB`), SHA-256 `6F432003C8447DDD2ED7D3F7298E7022DE34AF1F8B6F6DCCCBE14789AB31B142`
+
+## Next Manual Verification Required Before Stable Release
+1. Load/update unpacked in **Brave** (preserving existing IndexedDB: do NOT click Remove -> overwrite unpacked folder in place -> Reload `↻` -> verify Settings -> Warm Up Model / Repair Semantic Index -> confirm existing ~62 pages embed smoothly).
+2. Load unpacked in desktop **Google Chrome**, verify `Alt+Shift+R` side-panel toggle and interactive `rw` omnibox suggestions.

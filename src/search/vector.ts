@@ -61,6 +61,11 @@ export function cosineSimilarityNormalized(a: Float32Array, b: Float32Array): nu
  */
 export class VectorIndexCache {
   private packed: PackedVectorIndex | null = null;
+  private readonly removedDocs = new Set<string>();
+  private readonly overrideVectors = new Map<
+    string,
+    Array<{ chunkId: string; model: string; qVec: Int8Array; scale: number }>
+  >();
   private readonly maxVectors: number;
 
   constructor(maxVectors = 120_000) {
@@ -74,6 +79,54 @@ export class VectorIndexCache {
       this.packed.scales.fill(0);
       this.packed = null;
     }
+    this.removedDocs.clear();
+    this.overrideVectors.clear();
+  }
+
+  removeDocument(documentId: string): void {
+    if (!this.packed) return;
+    this.removedDocs.add(documentId);
+    this.overrideVectors.delete(documentId);
+  }
+
+  upsertDocumentVectors(
+    documentId: string,
+    model: string,
+    vectors: Array<{ chunkId: string; vector: Float32Array }>,
+  ): void {
+    if (!this.packed) return;
+    this.removedDocs.add(documentId);
+    if (vectors.length === 0) {
+      this.overrideVectors.delete(documentId);
+      return;
+    }
+    const items = vectors.map((v) => {
+      const { qVec, scale } = quantizeFloat32ToInt8(v.vector);
+      return {
+        chunkId: v.chunkId,
+        model,
+        qVec: new Int8Array(qVec),
+        scale,
+      };
+    });
+    this.overrideVectors.set(documentId, items);
+    // Compact periodically if overrides accumulate heavily
+    if (this.overrideVectors.size > 400) {
+      this.invalidate();
+    }
+  }
+
+  getOverlayState(): {
+    removedDocs: Set<string>;
+    overrideVectors: Map<
+      string,
+      Array<{ chunkId: string; model: string; qVec: Int8Array; scale: number }>
+    >;
+  } {
+    return {
+      removedDocs: this.removedDocs,
+      overrideVectors: this.overrideVectors,
+    };
   }
 
   getEstimatedHeapBytes(): number {
@@ -205,11 +258,13 @@ export async function searchSemanticVectors(
     }
     const { qVec: queryQ, scale: queryScale } = quantizeFloat32ToInt8(normalizedQuery);
     const { count, dimensions, matrix, scales, chunkIds, documentIds, models } = packed;
+    const { removedDocs, overrideVectors } = options.cache.getOverlayState();
     const unrolledEnd = dimensions - (dimensions & 3);
 
     for (let r = 0; r < count; r++) {
       if (targetModel && models[r] !== targetModel) continue;
       const docId = documentIds[r]!;
+      if (removedDocs.has(docId)) continue;
       if (candidateFilter && !candidateFilter.has(docId)) continue;
 
       const rowOffset = r * dimensions;
@@ -239,6 +294,29 @@ export async function searchSemanticVectors(
       } else if (score > existing.score) {
         existing.score = score;
         existing.bestChunkId = chunkIds[r]!;
+      }
+    }
+
+    // Score incrementally updated/captured document vectors without full matrix rebuild
+    for (const [docId, entries] of overrideVectors.entries()) {
+      if (candidateFilter && !candidateFilter.has(docId)) continue;
+      for (const entry of entries) {
+        if (targetModel && entry.model !== targetModel) continue;
+        if (entry.qVec.length !== dimensions) continue;
+        let acc = 0;
+        for (let i = 0; i < dimensions; i++) {
+          acc += queryQ[i]! * entry.qVec[i]!;
+        }
+        const score = acc * queryScale * entry.scale;
+        if (score < minScore) continue;
+        const existing = bestByDoc.get(docId);
+        if (!existing || score > existing.score) {
+          bestByDoc.set(docId, {
+            documentId: docId,
+            bestChunkId: entry.chunkId,
+            score,
+          });
+        }
       }
     }
   } else {

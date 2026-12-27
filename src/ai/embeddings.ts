@@ -58,6 +58,8 @@ async function detectPreferredDevice(): Promise<'webgpu' | 'wasm'> {
 export class LocalEmbeddingEngine {
   private extractor: FeatureExtractionPipeline | null = null;
   private initPromise: Promise<FeatureExtractionPipeline> | null = null;
+  private pendingHighPriority = 0;
+  private inferenceLock: Promise<void> = Promise.resolve();
   private status: ModelStatus = {
     state: 'idle',
     modelId: DEFAULT_EMBEDDING_MODEL,
@@ -181,6 +183,26 @@ export class LocalEmbeddingEngine {
     }
   }
 
+  private async runInferenceStep<T>(priority: 'high' | 'normal', fn: () => Promise<T>): Promise<T> {
+    if (priority === 'high') {
+      this.pendingHighPriority++;
+    }
+    const prev = this.inferenceLock;
+    let release!: () => void;
+    this.inferenceLock = new Promise<void>((res) => {
+      release = res;
+    });
+    try {
+      await prev;
+      return await fn();
+    } finally {
+      if (priority === 'high') {
+        this.pendingHighPriority = Math.max(0, this.pendingHighPriority - 1);
+      }
+      release();
+    }
+  }
+
   async embedTexts(
     texts: string[],
     modelId = DEFAULT_EMBEDDING_MODEL,
@@ -189,10 +211,17 @@ export class LocalEmbeddingEngine {
     if (texts.length === 0) return [];
     const pipe = await this.init(modelId);
     const vectors: Float32Array[] = [];
+    const priority = role === 'query' ? 'high' : 'normal';
 
     for (const text of texts) {
+      // Allow interactive search queries to preempt background passage chunk loops
+      while (priority === 'normal' && this.pendingHighPriority > 0) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
       const formatted = formatTextForEmbedding(text, modelId, role);
-      const output = await pipe(formatted, { pooling: 'mean', normalize: true });
+      const output = await this.runInferenceStep(priority, () =>
+        pipe(formatted, { pooling: 'mean', normalize: true }),
+      );
       const data = output.data as Float32Array | number[];
       vectors.push(normalizeVector(data));
     }

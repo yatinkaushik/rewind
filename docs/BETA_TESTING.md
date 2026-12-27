@@ -1,6 +1,6 @@
-# Beta Tester Guide & Feedback Protocol (`v0.7.0-rc`)
+# Beta Tester Guide & Feedback Protocol (`v0.7.2-rc.1`)
 
-Thank you for testing **Rewind v0.7.0-rc**! Rewind is a privacy-first, local-first AI browser memory extension. All captured webpages, semantic embeddings, collections, and optional encrypted vault data live strictly inside your local browser profile.
+Thank you for testing **Rewind v0.7.2-rc.1**! Rewind is a privacy-first, local-first AI browser memory extension. All captured webpages, semantic embeddings, collections, and optional encrypted vault data live strictly inside your local browser profile.
 
 ## Quick Start Checklist
 1. Install Rewind following [INSTALLATION.md](INSTALLATION.md).

@@ -110,9 +110,18 @@ export function resolveFollowUpQuery(
     };
   }
 
-  // 4. Short follow-up queries inherit recent conversation topic context cleanly
+  // 4. Genuine conversational continuation follow-ups (explicit anaphora / continuation phrasing),
+  // never hijacking standalone topic-switching questions like "What is CricArena?"
   const wordCount = question.split(/\s+/).filter(Boolean).length;
-  if (wordCount <= 7 && (lastUser || targetPool.length > 0)) {
+  const hasContinuationCue =
+    /\b(it|its|they|them|their|he|him|his|she|her|this|that|those|these|more|else|also|instead|compare|difference|pros|cons|summary|summarize|why|how about|what about)\b/i.test(
+      lower,
+    );
+  const introducesFreshEntityQuestion =
+    /^(?:what|who|which|where|when)\s+(?:is|are|was|were)\s+[A-Z0-9][A-Za-z0-9._-]*/.test(question) &&
+    !/\b(it|its|they|them|this|that|he|she|previous|earlier|other|same)\b/i.test(lower);
+
+  if (wordCount <= 7 && hasContinuationCue && !introducesFreshEntityQuestion && (lastUser || targetPool.length > 0)) {
     const contextHint = targetPool[0]?.title ?? lastUser?.content ?? '';
     return {
       retrievalQuery: `${contextHint} ${question}`.trim(),
